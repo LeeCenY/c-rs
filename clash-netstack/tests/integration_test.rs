@@ -1168,3 +1168,50 @@ fn test_full_tx_channel_does_not_spin() {
         "stack spun while the TX channel was full: {busy:?} CPU in 500 ms"
     );
 }
+
+/// Packets that cannot be parsed are dropped without ending the sink or the
+/// UDP socket.
+#[tokio::test]
+async fn test_malformed_packets_are_skipped() -> std::io::Result<()> {
+    init();
+
+    let (stack, _tcp_listener, udp_socket) = NetStack::new();
+    let (mut stack_sink, _stack_stream) = stack.split();
+    let (mut udp_read, _udp_write) = udp_socket.split();
+
+    let valid = build_udp_packet();
+
+    let mut bad_udp_length = valid.to_vec();
+    bad_udp_length[24..26].copy_from_slice(&3000u16.to_be_bytes());
+
+    let mut first_fragment = valid.to_vec();
+    first_fragment[6] = 0x20;
+
+    let mut last_fragment = valid.to_vec();
+    last_fragment[6..8].copy_from_slice(&185u16.to_be_bytes());
+
+    for packet in [
+        vec![0x45, 0, 0],
+        bad_udp_length,
+        first_fragment,
+        last_fragment,
+    ] {
+        stack_sink.send(Packet::new(packet)).await?;
+    }
+    stack_sink.send(Packet::new(valid)).await?;
+
+    let packet =
+        tokio::time::timeout(std::time::Duration::from_secs(5), udp_read.recv())
+            .await?;
+    assert_eq!(
+        packet.map(|p| p.local_addr),
+        Some(std::net::SocketAddr::from(([1, 1, 1, 1], 5000)))
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), udp_read.recv())
+            .await
+            .is_err(),
+        "a malformed packet was delivered"
+    );
+    Ok(())
+}
