@@ -15,12 +15,18 @@ use crate::common::utils;
 
 use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 
+/// Backoff range for retrying a failed first load.
+const FIRST_LOAD_RETRY_MIN: Duration = Duration::from_secs(5);
+const FIRST_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
+
 struct Inner {
     updated_at: SystemTime,
     hash: [u8; 16],
     /// The content loaded by `initial()` came from a cache older than the
     /// interval, so polling should refresh right away.
     stale: bool,
+    /// Content has been loaded at least once.
+    loaded: bool,
 }
 
 struct State {
@@ -85,6 +91,7 @@ where
                     updated_at: SystemTime::UNIX_EPOCH,
                     hash: [0; 16],
                     stale: false,
+                    loaded: false,
                 }),
                 updating: Mutex::new(()),
             }),
@@ -178,6 +185,7 @@ where
         // Commit only once the cache write succeeded.
         inner.hash = hash;
         inner.stale = immediately_update;
+        inner.loaded = true;
 
         Ok(items)
     }
@@ -186,18 +194,25 @@ where
     /// [`Fetcher::initial`]: when the cache was stale the first refresh runs
     /// right away, and its `on_update` must not be overwritten by the older
     /// initial items.
+    ///
+    /// If `initial` failed, the load is first retried with a backoff.
     pub async fn start_polling(&self) {
-        if self.ticker_interval.is_zero() {
+        let (stale, loaded) = {
+            let inner = self.state.inner.read().await;
+            (inner.stale, inner.loaded)
+        };
+        if loaded && self.ticker_interval.is_zero() {
             return;
         }
-        let stale = self.state.inner.read().await.stale;
         // The first tick is one interval out: `initial` just loaded the
         // content, and a stale cache is refreshed by `pull_loop` directly.
-        let ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + self.ticker_interval,
-            self.ticker_interval,
-        );
-        self.pull_loop(stale, ticker).await;
+        let ticker = (!self.ticker_interval.is_zero()).then(|| {
+            tokio::time::interval_at(
+                tokio::time::Instant::now() + self.ticker_interval,
+                self.ticker_interval,
+            )
+        });
+        self.pull_loop(stale, !loaded, ticker).await;
     }
 
     pub async fn update(&self) -> anyhow::Result<(T, bool)> {
@@ -239,6 +254,7 @@ where
                 })
                 .await??;
             }
+            this.loaded = true;
             return Ok((proxies, true));
         }
 
@@ -248,6 +264,7 @@ where
 
         this.hash = hash;
         this.updated_at = now;
+        this.loaded = true;
 
         Ok((proxies, false))
     }
@@ -259,31 +276,33 @@ where
 
     /// Run one update cycle, invoking `on_update` when the content changed.
     /// Shared by the polling loop and the file watcher so they can't diverge.
+    /// Returns whether the content was read and parsed.
     async fn run_update(
         state: Arc<State>,
         vehicle: ThreadSafeProviderVehicle,
         parser: Arc<P>,
         on_update: Option<Arc<U>>,
         name: &str,
-    ) {
+    ) -> bool {
         let (elm, same) =
             match Fetcher::<U, P>::update_inner(state, vehicle, parser).await {
                 Ok(result) => result,
                 Err(e) => {
                     warn!("{} update failed: {}", name, e);
-                    return;
+                    return false;
                 }
             };
 
         if same {
             trace!("fetcher {} no update", name);
-            return;
+            return true;
         }
 
         if let Some(on_update) = on_update {
             info!("fetcher {} updated", name);
             on_update(elm).await;
         }
+        true
     }
 
     /// Watch the provider's local file and reload its content on change.
@@ -391,7 +410,8 @@ where
     async fn pull_loop(
         &self,
         immediately_update: bool,
-        mut ticker: tokio::time::Interval,
+        retry_first_load: bool,
+        mut ticker: Option<tokio::time::Interval>,
     ) {
         let state = self.state.clone();
         let vehicle = self.vehicle.clone();
@@ -400,6 +420,11 @@ where
         let name = self.name.clone();
         let cancel_token = self.cancel_token.clone();
         let fire_immediately = immediately_update;
+        let max_retry_delay = if self.ticker_interval.is_zero() {
+            FIRST_LOAD_RETRY_MAX
+        } else {
+            self.ticker_interval.min(FIRST_LOAD_RETRY_MAX)
+        };
 
         tokio::spawn(async move {
             let run = |()| {
@@ -412,13 +437,32 @@ where
                 )
             };
 
-            if fire_immediately {
+            if retry_first_load {
+                let mut delay = FIRST_LOAD_RETRY_MIN.min(max_retry_delay);
+                loop {
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    // A manual update or the watcher may have loaded it.
+                    if state.inner.read().await.loaded || run(()).await {
+                        break;
+                    }
+                    delay = (delay * 2).min(max_retry_delay);
+                }
+                if let Some(ticker) = ticker.as_mut() {
+                    ticker.reset();
+                }
+            } else if fire_immediately {
                 run(()).await;
             }
+            let Some(mut ticker) = ticker else { return };
             loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => break,
-                    _ = ticker.tick() => run(()).await,
+                    _ = ticker.tick() => {
+                        run(()).await;
+                    }
                 }
             }
         });
@@ -672,6 +716,135 @@ mod tests {
                 usize::from(stale) + 1
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_first_load_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(path.to_str().unwrap().to_owned());
+        let r = reads.clone();
+        vehicle.expect_read().returning(move || {
+            if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+                Err(std::io::Error::other("network is unreachable"))
+            } else {
+                Ok(b"rules".to_vec())
+            }
+        });
+        // `File` skips the blocking cache write, which upsets the paused clock.
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+
+        let installed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let updater = {
+            let installed = installed.clone();
+            move |input: String| -> BoxFuture<'static, ()> {
+                installed.lock().unwrap().push(input);
+                Box::pin(async {})
+            }
+        };
+        let f = Fetcher::new(
+            "retry".to_string(),
+            Duration::from_secs(3600),
+            Arc::new(vehicle),
+            |i: &[u8]| -> anyhow::Result<String> {
+                Ok(String::from_utf8_lossy(i).into_owned())
+            },
+            Some(updater),
+        );
+        let reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
+
+        assert!(f.initial().await.is_err());
+        f.start_polling().await;
+
+        // Retries run at 5s, 15s and 35s; the last one succeeds.
+        sleep(Duration::from_secs(34)).await;
+        assert_eq!(reads(), 3);
+        assert!(installed.lock().unwrap().is_empty());
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(reads(), 4);
+        assert_eq!(*installed.lock().unwrap(), ["rules"]);
+
+        // Regular polling counts from the successful load.
+        sleep(Duration::from_secs(3598)).await;
+        assert_eq!(reads(), 4);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(reads(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_first_load_is_retried_without_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(path.to_str().unwrap().to_owned());
+        let r = reads.clone();
+        vehicle.expect_read().returning(move || {
+            if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1 {
+                Err(std::io::Error::other("network is unreachable"))
+            } else {
+                Ok(b"rules".to_vec())
+            }
+        });
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+        let f = Fetcher::new(
+            "retry".to_string(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            |i: &[u8]| -> anyhow::Result<String> {
+                Ok(String::from_utf8_lossy(i).into_owned())
+            },
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+
+        assert!(f.initial().await.is_err());
+        f.start_polling().await;
+        sleep(Duration::from_secs(6)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_update_stops_first_load_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(path.to_str().unwrap().to_owned());
+        let r = reads.clone();
+        vehicle.expect_read().returning(move || {
+            // Only the manual update succeeds.
+            match r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                1 => Ok(b"rules".to_vec()),
+                _ => Err(std::io::Error::other("network is unreachable")),
+            }
+        });
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+        let f = Fetcher::new(
+            "retry".to_string(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            |i: &[u8]| -> anyhow::Result<String> {
+                Ok(String::from_utf8_lossy(i).into_owned())
+            },
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+
+        assert!(f.initial().await.is_err());
+        f.start_polling().await;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(f.update().await.unwrap().0, "rules");
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// An http cache is replaced atomically, leaving no temp file behind.
