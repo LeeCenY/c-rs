@@ -968,32 +968,36 @@ impl ClashResolver for EnhancedResolver {
         self.fake_dns.is_some()
     }
 
-    async fn fake_ip_ipv6_response(
-        &self,
-        request: &op::Message,
-    ) -> Option<op::Message> {
+    async fn fake_ip_response(&self, request: &op::Message) -> Option<op::Message> {
         let pool = self.fake_dns.as_ref()?;
         let query = request.queries.first()?;
+        let kind = query.query_type();
+        if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
+            return None;
+        }
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
         let hosts = self.hosts_entry(host);
         if hosts.is_none() && self.fake_dns_for(host).is_none() {
             return None;
         }
-        let mut response = build_dns_response_message(request, true, false);
-        if self.ipv6() {
-            let ip = match hosts {
-                Some(ips) => pick_v6(ips),
-                None => pool.lookup_v6(host).await,
-            };
-            if let Some(ip) = ip {
-                response.add_answer(rr::Record::from_rdata(
-                    query.name().clone(),
-                    super::super::server::DEFAULT_DNS_SERVER_TTL,
-                    rr::RData::AAAA(rr::rdata::AAAA(ip)),
-                ));
+        let data = match (kind, hosts) {
+            (rr::RecordType::A, Some(ips)) => pick_v4(ips).map(rr::RData::from),
+            (rr::RecordType::A, None) => {
+                pool.lookup_v4(host).await.map(rr::RData::from)
             }
-        }
+            _ if !self.ipv6() => None,
+            (_, Some(ips)) => pick_v6(ips).map(rr::RData::from),
+            (_, None) => pool.lookup_v6(host).await.map(rr::RData::from),
+        };
+        let mut response = build_dns_response_message(request, true, false);
+        response.add_answers(data.map(|data| {
+            rr::Record::from_rdata(
+                query.name().clone(),
+                super::super::server::DEFAULT_DNS_SERVER_TTL,
+                data,
+            )
+        }));
         Some(response)
     }
 
@@ -1216,7 +1220,7 @@ mod tests {
         );
         assert!(
             resolver
-                .fake_ip_ipv6_response(&query("router.lan.", rr::RecordType::AAAA))
+                .fake_ip_response(&query("router.lan.", rr::RecordType::AAAA))
                 .await
                 .is_none()
         );
@@ -1301,7 +1305,7 @@ dns:
             }
             assert!(
                 resolver
-                    .fake_ip_ipv6_response(&query("router.lan", RecordType::AAAA))
+                    .fake_ip_response(&query("router.lan", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1309,7 +1313,7 @@ dns:
             assert!(!resolver.answers_with_fake_ip("Router.LAN").await);
             assert!(
                 resolver
-                    .fake_ip_ipv6_response(&query("Router.LAN", RecordType::AAAA))
+                    .fake_ip_response(&query("Router.LAN", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1967,13 +1971,14 @@ dns:
         assert!(resolver.fake_dns_for("PROXY.example.com.").is_none());
         assert!(resolver.fake_dns_for("target.example.com").is_some());
         for ty in [
+            rr::RecordType::A,
             rr::RecordType::AAAA,
             rr::RecordType::HTTPS,
             rr::RecordType::SVCB,
         ] {
             assert!(
                 resolver
-                    .fake_ip_ipv6_response(&query("PROXY.example.com.", ty))
+                    .fake_ip_response(&query("PROXY.example.com.", ty))
                     .await
                     .is_none()
             );
