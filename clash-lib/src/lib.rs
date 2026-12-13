@@ -920,7 +920,10 @@ async fn create_components(
     );
 
     if let Some(rd) = &rule_dispatch
-        && rd.outbound_manager.set(outbound_manager.clone()).is_err()
+        && rd
+            .outbound_manager
+            .set(Arc::downgrade(&outbound_manager))
+            .is_err()
     {
         warn!(
             "RuleDispatch outbound_manager OnceLock was already set — this is \
@@ -945,18 +948,18 @@ async fn create_components(
     debug!("initializing router");
     // Rule providers compile GeoSite groups whenever they refresh.
     let keep_sites = !config.rule_providers.is_empty();
-    let router = Arc::new(
-        Router::new(
-            config.rules,
-            config.rule_providers,
-            dns_resolver.clone(),
-            country_mmdb,
-            geo_databases.mmdb(Database::Asn),
-            geo_databases.sites(),
-            cwd.to_string_lossy().to_string(),
-        )
-        .await,
-    );
+    let router = Router::new(
+        config.rules,
+        config.rule_providers,
+        dns_resolver.clone(),
+        country_mmdb,
+        geo_databases.mmdb(Database::Asn),
+        geo_databases.sites(),
+        cwd.to_string_lossy().to_string(),
+    )
+    // Its provider refreshes and group tasks are already running.
+    .inspect_err(|_| outbound_manager.stop())?;
+    let router = Arc::new(router);
     dns_rule_sets.bind(router.get_rule_providers());
     // Some providers may have loaded before they were bound.
     for name in router.get_rule_providers().keys() {
@@ -967,7 +970,7 @@ async fn create_components(
     }
 
     if let Some(rd) = &rule_dispatch
-        && rd.router.set(router.clone()).is_err()
+        && rd.router.set(Arc::downgrade(&router)).is_err()
     {
         warn!(
             "RuleDispatch router OnceLock was already set — this is unexpected and \
