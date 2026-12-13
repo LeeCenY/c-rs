@@ -13,7 +13,7 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, try_create_dualstack_tcplistener},
+        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
     },
 };
 use async_trait::async_trait;
@@ -118,6 +118,14 @@ impl InboundHandlerTrait for AnytlsInbound {
                         warn!(
                             "anytls inbound {}: connection from {} rejected (not allowed)",
                             self.addr, src_addr
+                        );
+                        continue;
+                    }
+
+                    if let Err(e) = apply_tcp_options(&stream) {
+                        warn!(
+                            "anytls inbound {}: apply_tcp_options failed: {e}",
+                            self.addr
                         );
                         continue;
                     }
