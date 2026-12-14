@@ -13,7 +13,7 @@ use crate::{
             InterfaceSelection, OutboundInterface, SharedOutboundInterface,
             set_net_config,
         },
-        outbound::manager::OutboundManager,
+        outbound::manager::{OutboundManager, OutboundManagerOptions},
         profile,
         remote_content_manager::ProxyManager,
         router::Router,
@@ -905,31 +905,33 @@ async fn create_components(
     .await;
 
     debug!("initializing outbound manager");
+    let groups = config
+        .proxy_groups
+        .into_values()
+        .filter_map(|x| match x {
+            OutboundProxy::ProxyGroup(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    let proxy_manager = ProxyManager::new(
+        dns_resolver.clone(),
+        config.general.routing_mask,
+        config.general.unified_delay,
+        default_interface.clone(),
+    );
     let outbound_manager = Arc::new(
-        OutboundManager::new(
+        OutboundManager::new(OutboundManagerOptions {
             plain_outbounds,
-            config
-                .proxy_groups
-                .into_values()
-                .filter_map(|x| match x {
-                    OutboundProxy::ProxyGroup(g) => Some(g),
-                    _ => None,
-                })
-                .collect(),
-            config.proxy_providers,
-            config.proxy_names,
-            dns_resolver.clone(),
-            cache_store.clone(),
-            cwd.to_string_lossy().to_string(),
-            ProxyManager::new(
-                dns_resolver.clone(),
-                config.general.routing_mask,
-                config.general.unified_delay,
-                default_interface.clone(),
-            ),
-            outbound_registry.clone(),
+            groups,
+            proxy_providers: config.proxy_providers,
+            proxy_names: config.proxy_names,
+            dns_resolver: dns_resolver.clone(),
+            cache_store: cache_store.clone(),
+            cwd: cwd.to_string_lossy().to_string(),
+            proxy_manager,
+            outbound_registry,
             plugins,
-        )
+        })
         .await?,
     );
 
