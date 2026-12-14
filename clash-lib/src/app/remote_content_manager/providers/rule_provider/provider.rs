@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, normalize_domain},
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -544,7 +544,26 @@ fn make_rules(
 fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
     let mut trie = trie::StringTrie::new();
     for rule in rules {
-        trie.insert(&rule, Arc::new(true));
+        // Connections carry other names in Punycode. Each label on its own:
+        // a wildcard is not valid next to a right-to-left label.
+        let dots = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
+        let labels = rule.split(dots).map(|label| {
+            if label.is_ascii() {
+                return Some(label.to_owned());
+            }
+            // STD3 rejects symbols: a full-width one must not become a
+            // wildcard.
+            let deny = idna::AsciiDenyList::STD3;
+            let ascii = idna::domain_to_ascii_cow(label.as_bytes(), deny).ok()?;
+            // Invisible characters alone convert to nothing.
+            (!ascii.is_empty()).then(|| ascii.into_owned())
+        });
+        let domain = labels.collect::<Option<Vec<_>>>();
+        if !domain.is_some_and(|labels| {
+            trie.insert(&normalize_domain(&labels.join(".")), Arc::new(true))
+        }) {
+            warn!("ignoring invalid domain in rule set: {rule}");
+        }
     }
     Ok(trie)
 }
@@ -693,6 +712,52 @@ mod tests {
             ..Default::default()
         };
         assert!(provider.search(&sess));
+    }
+
+    #[test]
+    fn domain_rules_ignore_case_and_accept_unicode() -> anyhow::Result<()> {
+        let rules = [
+            "Example.COM",
+            "+.Suffix.org.",
+            "+.例子.中国",
+            ".点.cn",
+            "*.星.cn",
+            "+.مثال.مصر",
+            "星.中国。",
+            "１２.example.org",
+            "＋.星.org",
+            "%2a。星.org",
+            "bad host例",
+            "\u{ad}.invisible.org",
+            "\u{ad}。hidden.org",
+            "⒈\u{ad}.numbered.org",
+            "全。角．点｡org",
+        ];
+        let set = crate::common::succinct_set::DomainSet::from(
+            super::make_domain_rules(rules.map(str::to_owned).to_vec())?,
+        );
+        for host in [
+            "example.com",
+            "EXAMPLE.com",
+            "a.suffix.org",
+            "xn--fsqu00a.xn--fiqs8s",
+            "www.xn--fsqu00a.xn--fiqs8s",
+            "a.b.xn--3px.cn",
+            "a.xn--kiv.cn",
+            "www.xn--mgbh0fb.xn--wgbh1c",
+            "xn--kiv.xn--fiqs8s",
+            "12.example.org",
+            "xn--15q.xn--oy2a.xn--3px.org",
+        ] {
+            assert!(set.has(host), "{host}");
+        }
+        assert!(!set.has("xn--3px.cn"));
+        assert!(!set.has("a.b.xn--kiv.cn"));
+        assert!(!set.has("a.xn--kiv.org"));
+        assert!(!set.has("a.invisible.org"));
+        assert!(!set.has("a.hidden.org"));
+        assert!(!set.has("a.numbered.org"));
+        Ok(())
     }
 
     #[tokio::test]
