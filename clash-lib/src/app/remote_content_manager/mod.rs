@@ -1,6 +1,6 @@
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface, SocketMark},
+    app::net::{OutboundInterface, SocketMark},
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         singleflight::SingleFlight,
@@ -144,19 +144,18 @@ fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
 }
 
 impl ProxyManager {
-    pub fn new(
-        dns_resolver: ThreadSafeDNSResolver,
-        fw_mark: Option<SocketMark>,
-    ) -> Self {
-        Self::with_interface(
+    /// A manager without a routing mark, on the default interface.
+    #[cfg(test)]
+    pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
+        Self::new(
             dns_resolver,
-            fw_mark,
+            None,
             false,
-            DEFAULT_OUTBOUND_INTERFACE.clone(),
+            crate::app::net::DEFAULT_OUTBOUND_INTERFACE.clone(),
         )
     }
 
-    pub(crate) fn with_interface(
+    pub(crate) fn new(
         dns_resolver: ThreadSafeDNSResolver,
         fw_mark: Option<SocketMark>,
         unified_delay: bool,
@@ -830,7 +829,7 @@ mod tests {
         mock_resolver.expect_ipv6().return_const(false);
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
 
         let mock_handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
 
@@ -891,7 +890,7 @@ mod tests {
         });
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
 
         let mut mock_handler = MockDummyOutboundHandler::new();
         mock_handler
@@ -935,7 +934,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
         let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
             name: "dead".into(),
@@ -976,7 +975,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
         let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
             name: "dead".into(),
@@ -1012,7 +1011,7 @@ mod tests {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
         manager
             .report_delay("up", true, Duration::from_millis(100))
             .await;
@@ -1035,7 +1034,7 @@ mod tests {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
         manager
             .report_delay("p", true, Duration::from_millis(100))
             .await;
@@ -1068,7 +1067,7 @@ mod tests {
             .returning(|_, _| Ok(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))));
         mock_resolver.expect_ipv6().return_const(false);
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
         let handler: crate::proxy::AnyOutboundHandler =
             Arc::new(direct::Handler::new(PROXY_DIRECT));
 
@@ -1116,7 +1115,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
         let mut handler = MockDummyOutboundHandler::new();
         handler.expect_name().return_const("dead".to_owned());
         handler

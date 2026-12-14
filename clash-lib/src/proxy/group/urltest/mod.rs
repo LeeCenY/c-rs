@@ -780,7 +780,7 @@ mod tests {
         provider.expect_name().return_const("provider1".to_owned());
         provider.expect_proxies().returning(Vec::new);
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
             super::HandlerOptions {
                 name: "test".to_owned(),
@@ -806,7 +806,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
             .await;
@@ -871,7 +871,7 @@ mod tests {
             }
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         proxy_manager
             .report_delay("a", true, Duration::from_millis(50))
             .await;
@@ -916,7 +916,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=100ms, b=110ms, tolerance=50ms -> normal: no switch, pick a
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
@@ -962,7 +962,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=100ms, b=50ms -> b is faster
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
@@ -1008,7 +1008,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=20ms, b=50ms -> a is faster
         proxy_manager
             .report_delay("a", true, Duration::from_millis(20))
