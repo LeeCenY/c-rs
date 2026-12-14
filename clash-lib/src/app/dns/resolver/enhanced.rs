@@ -1,7 +1,8 @@
 use crate::{
     Error,
     app::{
-        dns::helper::build_dns_response_message, net::SharedOutboundInterface,
+        dns::helper::{build_dns_response_message, is_server_failure},
+        net::SharedOutboundInterface,
         profile::ThreadSafeCacheFile,
     },
     common::{singleflight::SingleFlight, trie},
@@ -404,7 +405,7 @@ impl EnhancedResolver {
             let mut last_err = None;
             while let Some((c, res)) = queries.next().await {
                 match res {
-                    Ok(msg) if Self::is_server_failure(&msg) => {
+                    Ok(msg) if is_server_failure(&msg) => {
                         debug!(
                             client = c.id(),
                             rcode = ?msg.metadata.response_code,
@@ -434,15 +435,6 @@ impl EnhancedResolver {
             result = race => result,
             _ = timeout => Err(Error::DNSError("DNS query timeout".into()).into())
         }
-    }
-
-    /// Upstream replies that mean "this server could not answer", as opposed
-    /// to a real answer such as NOERROR or NXDOMAIN.
-    fn is_server_failure(msg: &op::Message) -> bool {
-        matches!(
-            msg.metadata.response_code,
-            op::ResponseCode::ServFail | op::ResponseCode::Refused
-        )
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -559,7 +551,8 @@ impl EnhancedResolver {
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && msg.metadata.response_code != op::ResponseCode::NXDomain
-            && !EnhancedResolver::is_server_failure(msg)
+            && !is_server_failure(msg)
+            && !msg.metadata.truncation
             && {
                 let ips = EnhancedResolver::ip_list_of_message(msg);
                 ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified())
@@ -946,8 +939,7 @@ impl ClashResolver for EnhancedResolver {
         self.fake_dns.is_some()
     }
 
-    async fn fake_ip_response(&self, request: &op::Message) -> Option<op::Message> {
-        let pool = self.fake_dns.as_ref()?;
+    async fn local_response(&self, request: &op::Message) -> Option<op::Message> {
         let query = request.queries.first()?;
         let kind = query.query_type();
         if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
@@ -955,18 +947,23 @@ impl ClashResolver for EnhancedResolver {
         }
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
-        let hosts = self.hosts_entry(host);
-        if hosts.is_none() && self.fake_dns_for(host).is_none() {
-            return None;
-        }
-        let data = match (kind, hosts) {
-            (rr::RecordType::A, Some(ips)) => pick_v4(ips).map(rr::RData::from),
-            (rr::RecordType::A, None) => {
-                pool.lookup_v4(host).await.map(rr::RData::from)
+        let wants_v4 = kind == rr::RecordType::A;
+        let data = match self.hosts_entry(host) {
+            // Not saved for the reverse lookup: the dispatcher would dial the
+            // name, which outbounds resolve without `hosts`.
+            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
+            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
+            Some(_) => None,
+            None => {
+                let pool = self.fake_dns_for(host)?;
+                if wants_v4 {
+                    pool.lookup_v4(host).await.map(rr::RData::from)
+                } else if self.ipv6() {
+                    pool.lookup_v6(host).await.map(rr::RData::from)
+                } else {
+                    None
+                }
             }
-            _ if !self.ipv6() => None,
-            (_, Some(ips)) => pick_v6(ips).map(rr::RData::from),
-            (_, None) => pool.lookup_v6(host).await.map(rr::RData::from),
         };
         let mut response = build_dns_response_message(request, true);
         response.add_answers(data.map(|data| {
@@ -1196,7 +1193,7 @@ mod tests {
         );
         assert!(
             resolver
-                .fake_ip_response(&query("router.lan.", rr::RecordType::AAAA))
+                .local_response(&query("router.lan.", rr::RecordType::AAAA))
                 .await
                 .is_none()
         );
@@ -1279,7 +1276,7 @@ dns:
             }
             assert!(
                 resolver
-                    .fake_ip_response(&query("router.lan", RecordType::AAAA))
+                    .local_response(&query("router.lan", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1287,7 +1284,7 @@ dns:
             assert!(!resolver.answers_with_fake_ip("Router.LAN").await);
             assert!(
                 resolver
-                    .fake_ip_response(&query("Router.LAN", RecordType::AAAA))
+                    .local_response(&query("Router.LAN", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1958,7 +1955,7 @@ dns:
         ] {
             assert!(
                 resolver
-                    .fake_ip_response(&query("PROXY.example.com.", ty))
+                    .local_response(&query("PROXY.example.com.", ty))
                     .await
                     .is_none()
             );
@@ -2034,6 +2031,32 @@ dns:
                 Some(ip.parse().unwrap())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dns_clients_get_hosts_entries_without_fake_ip() -> anyhow::Result<()> {
+        let mut hosts = crate::common::trie::StringTrie::new();
+        hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse()?]));
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.hosts = Some(hosts);
+        resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
+            lru_time_cache::LruCache::with_capacity(16),
+        )));
+
+        for (kind, expected) in [
+            (rr::RecordType::A, vec![rr::RData::A("192.0.2.1".parse()?)]),
+            (rr::RecordType::AAAA, vec![]),
+        ] {
+            let reply = resolver.local_response(&query("V4.test.", kind)).await;
+            let answers = reply
+                .map(|r| r.answers.into_iter().map(|x| x.data).collect::<Vec<_>>());
+            assert_eq!(answers, Some(expected));
+        }
+        // A connection to the address must keep it as its destination.
+        assert_eq!(resolver.cached_for("192.0.2.1".parse()?).await, None);
+        let other = query("other.test.", rr::RecordType::A);
+        assert!(resolver.local_response(&other).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2166,6 +2189,7 @@ dns:
     struct FakeUpstream {
         /// `None` = transport error
         reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
+        truncated: bool,
         delay: std::time::Duration,
         calls: std::sync::atomic::AtomicUsize,
         /// When set, the number of calls `watch` had received by the time
@@ -2181,6 +2205,7 @@ dns:
         ) -> Self {
             Self {
                 reply,
+                truncated: false,
                 delay: std::time::Duration::from_millis(delay_ms),
                 calls: Default::default(),
                 watch: None,
@@ -2220,6 +2245,7 @@ dns:
             let mut response =
                 op::Message::response(msg.metadata.id, op::OpCode::Query);
             response.metadata.response_code = rcode;
+            response.metadata.truncation = self.truncated;
             if let Some(ip) = ip {
                 response.add_answer(rr::Record::from_rdata(
                     msg.queries[0].name().clone(),
@@ -2238,6 +2264,29 @@ dns:
         q.set_query_type(rr::RecordType::A);
         m.add_query(q);
         m
+    }
+
+    #[tokio::test]
+    async fn truncated_replies_are_not_cached() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        for (truncated, calls) in [(true, 2), (false, 1)] {
+            let reply = (op::ResponseCode::NoError, Some(Ipv4Addr::LOCALHOST));
+            let upstream = Arc::new(FakeUpstream {
+                truncated,
+                ..FakeUpstream::new(Some(reply), 0)
+            });
+            let mut resolver = EnhancedResolver::new_default().await;
+            resolver.main = vec![upstream.clone()];
+            resolver.lru_cache =
+                Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+            for _ in 0..2 {
+                let reply = resolver.exchange(&a_query("big.test.")).await?;
+                assert_eq!(reply.metadata.truncation, truncated);
+            }
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+        }
+        Ok(())
     }
 
     #[tokio::test]
