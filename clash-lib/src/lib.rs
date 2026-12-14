@@ -484,6 +484,8 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
+            // The new components read the file.
+            old_components.cache_store.flush().await;
             #[cfg(feature = "tun")]
             let tun_reload = tun::TunReload::before_bootstrap(
                 &old_components.tun_runner,
@@ -607,6 +609,7 @@ async fn start_with_overrides(
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;
+        components.cache_store.flush().await;
     });
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
         .await
@@ -792,8 +795,11 @@ async fn create_components(
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
         cwd.join(cache_name).as_path().to_str().unwrap(),
-        config.profile.store_selected,
-        config.dns.store_fake_ip,
+        profile::Persistence {
+            selected: config.profile.store_selected,
+            fake_ip: config.dns.store_fake_ip,
+            smart_stats: config.profile.store_smart_stats,
+        },
     );
 
     let system_resolver = Arc::new(
