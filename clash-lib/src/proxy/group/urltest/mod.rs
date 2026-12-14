@@ -213,7 +213,6 @@ impl AdaptiveState {
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
-    pub udp: bool,
 }
 
 pub struct Handler {
@@ -578,9 +577,6 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        if self.opts.udp {
-            return true;
-        }
         match self.fastest(false).await {
             Some(fastest) => fastest.support_udp().await,
             None => false,
@@ -788,7 +784,6 @@ mod tests {
         let handler = super::Handler::new(
             super::HandlerOptions {
                 name: "test".to_owned(),
-                udp: true,
                 ..Default::default()
             },
             0,
