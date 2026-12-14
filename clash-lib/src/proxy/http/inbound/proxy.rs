@@ -2,13 +2,17 @@ use crate::app::net::SocketMark;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures::{TryFutureExt, future::BoxFuture};
 
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
-use hyper::{Method, Request, Response, Uri, body::Incoming, server::conn::http1};
+use hyper::{
+    Method, Request, Response, Uri, body::Incoming, server::conn::http1,
+    upgrade::OnUpgrade,
+};
 
 use hyper_util::{
     client::legacy::Client,
@@ -16,11 +20,14 @@ use hyper_util::{
 };
 
 type HttpClient = Client<Connector, Incoming>;
-use tracing::{instrument, warn};
+use tracing::{debug, instrument, warn};
 
 use crate::{
     app::dispatcher::Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::map_io_error},
+    common::{
+        auth::ThreadSafeAuthenticator, errors::map_io_error,
+        io::copy_buf_bidirectional_with_timeout,
+    },
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
 };
@@ -31,6 +38,7 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     let port = r.port_u16().unwrap_or(
         match r.scheme().map(|s| s.as_str()).unwrap_or("http") {
             "http" => 80 as _,
+            s if s.eq_ignore_ascii_case("ws") => 80 as _,
             "https" => 443 as _,
             _ => return None,
         },
@@ -60,7 +68,6 @@ async fn proxy(
         return Ok(res);
     }
 
-    // TODO: handle other upgrades: https://github.com/hyperium/hyper/blob/master/examples/upgrades.rs
     if req.method() == Method::CONNECT {
         match maybe_socks_addr(req.uri()) {
             Some(addr) => {
@@ -102,12 +109,23 @@ async fn proxy(
     } else {
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
+        let downstream = hyper::upgrade::on(&mut req);
         match client
             .request(req)
             .map_err(|x| ProxyError::General(x.to_string()))
             .await
         {
-            Ok(res) => Ok(res.map(|b| b.map_err(map_io_error).boxed())),
+            Ok(mut res) => {
+                if res.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
+                    let upstream = hyper::upgrade::on(&mut res);
+                    tokio::spawn(async move {
+                        if let Err(e) = tunnel(downstream, upstream).await {
+                            debug!("http proxy upgrade from {src} ended: {e}");
+                        }
+                    });
+                }
+                Ok(res.map(|b| b.map_err(map_io_error).boxed()))
+            }
             Err(e) => {
                 warn!("http proxy error: {}", e);
                 Ok(Response::builder()
@@ -117,6 +135,29 @@ async fn proxy(
             }
         }
     }
+}
+
+/// Relays an upgraded connection, such as a WebSocket.
+async fn tunnel(
+    downstream: OnUpgrade,
+    upstream: OnUpgrade,
+) -> Result<(), ProxyError> {
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let upgraded = futures::future::try_join(downstream, upstream);
+    let (downstream, upstream) = tokio::time::timeout(TIMEOUT, upgraded)
+        .await
+        .map_err(|_| ProxyError::General("upgrade timed out".to_owned()))?
+        .map_err(|e| ProxyError::General(e.to_string()))?;
+    copy_buf_bidirectional_with_timeout(
+        &mut TokioIo::new(downstream),
+        &mut TokioIo::new(upstream),
+        16 * 1024,
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await
+    .map_err(|e| ProxyError::General(format!("{e:?}")))?;
+    Ok(())
 }
 
 struct ProxyService {
@@ -193,6 +234,9 @@ mod tests {
             ),
             ("192.0.2.1:443", SocksAddr::Ip("192.0.2.1:443".parse()?)),
             ("http://[::1]/path", SocksAddr::Ip("[::1]:80".parse()?)),
+            ("ws://192.0.2.1/ws", SocksAddr::Ip("192.0.2.1:80".parse()?)),
+            ("Ws://192.0.2.1/ws", SocksAddr::Ip("192.0.2.1:80".parse()?)),
+            ("ws://192.0.2.1:81/", SocksAddr::Ip("192.0.2.1:81".parse()?)),
             ("a.test:443", SocksAddr::Domain("a.test".to_owned(), 443)),
         ] {
             assert_eq!(maybe_socks_addr(&uri.parse()?), Some(expected));

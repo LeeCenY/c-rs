@@ -2,7 +2,7 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical},
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical, is_own_listener},
     session::{Network, Session, Type},
 };
 
@@ -53,6 +53,7 @@ impl InboundHandlerTrait for RedirInbound {
     async fn listen_tcp(&self) -> std::io::Result<()> {
         let acceptor =
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
+        let listen_addr = acceptor.local_addr()?;
 
         loop {
             let (socket, src_addr) = acceptor.accept().await;
@@ -65,6 +66,10 @@ impl InboundHandlerTrait for RedirInbound {
                     continue;
                 }
             };
+            if is_own_listener(listen_addr, orig_dst) {
+                warn!("redir: {src_addr} connected to the listener itself");
+                continue;
+            }
 
             let sess = Session {
                 network: Network::Tcp,

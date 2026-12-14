@@ -9,7 +9,7 @@ use crate::{
         datagram::UdpPacket,
         dns_hijack::DnsHijacker,
         utils::{
-            AllowLan, SourceFilter, TcpAcceptor, ToCanonical,
+            AllowLan, SourceFilter, TcpAcceptor, ToCanonical, is_own_listener,
             try_create_dualstack_socket,
         },
     },
@@ -84,6 +84,7 @@ impl InboundHandlerTrait for TproxyInbound {
         socket.listen(1024)?;
 
         let listener = TcpListener::from_std(socket.into())?;
+        let listen_addr = listener.local_addr()?;
 
         let acceptor = TcpAcceptor::new(listener, self.sources.clone(), "tproxy");
 
@@ -98,6 +99,10 @@ impl InboundHandlerTrait for TproxyInbound {
                     continue;
                 }
             };
+            if is_own_listener(listen_addr, orig_dst) {
+                warn!("tproxy: {src_addr} connected to the listener itself");
+                continue;
+            }
 
             let sess = Session {
                 network: Network::Tcp,
@@ -341,6 +346,13 @@ async fn handle_inbound_datagram(
                                 }
                             });
                             continue;
+                        }
+                        if is_own_listener(socket.local_addr, orig_dst) {
+                            debug!(
+                                "tproxy: {} sent to the listener itself",
+                                meta.addr
+                            );
+                            break;
                         }
 
                         trace!("tproxy -> dispatcher: {:?}", pkt);
