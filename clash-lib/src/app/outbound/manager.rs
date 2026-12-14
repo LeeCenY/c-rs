@@ -5,7 +5,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
-            ProxyManager,
+            ProxyHealth,
             healthcheck::HealthCheck,
             providers::{
                 ProviderVehicleType, ThreadSafeProviderVehicle, file_vehicle,
@@ -50,7 +50,7 @@ pub struct OutboundManager {
     registry: OutboundHandlerRegistry,
     /// name -> provider
     proxy_providers: HashMap<String, ArcProxyProvider>,
-    proxy_manager: ProxyManager,
+    proxy_health: ProxyHealth,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
 }
 
@@ -63,7 +63,7 @@ pub(crate) struct OutboundManagerOptions {
     pub dns_resolver: ThreadSafeDNSResolver,
     pub cache_store: ThreadSafeCacheFile,
     pub cwd: String,
-    pub proxy_manager: ProxyManager,
+    pub proxy_health: ProxyHealth,
     /// Filled with every outbound and group once they are loaded.
     pub outbound_registry: OutboundHandlerRegistry,
     pub plugins: Plugins,
@@ -99,7 +99,7 @@ impl OutboundManager {
             dns_resolver,
             cache_store,
             cwd,
-            proxy_manager,
+            proxy_health,
             outbound_registry,
             plugins,
         }: OutboundManagerOptions,
@@ -113,7 +113,7 @@ impl OutboundManager {
 
         let mut m = Self {
             registry: outbound_registry,
-            proxy_manager,
+            proxy_health,
             selector_control,
             proxy_providers: provider_registry,
         };
@@ -267,7 +267,7 @@ impl OutboundManager {
         proxy: &AnyOutboundHandler,
         name: &str,
     ) {
-        let (alive, history) = self.proxy_manager.alive_and_history(name).await;
+        let (alive, history) = self.proxy_health.alive_and_history(name).await;
         let support_udp = proxy.support_udp().await;
 
         let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
@@ -292,10 +292,9 @@ impl OutboundManager {
         );
     }
 
-    /// a wrapper of proxy_manager.url_test so that proxy_manager is not
-    /// exposed.
+    /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.
     ///
-    /// `force` is forwarded to [`ProxyManager::check`]: `true` for manual
+    /// `force` is forwarded to [`ProxyHealth::check`]: `true` for manual
     /// user-triggered latency tests (bypass backoff, test every node),
     /// `false` for automatic health checks (honour backoff for dead nodes).
     pub async fn url_test(
@@ -305,8 +304,8 @@ impl OutboundManager {
         timeout: Duration,
         force: bool,
     ) -> Vec<std::io::Result<(Duration, Duration)>> {
-        let proxy_manager = self.proxy_manager.clone();
-        proxy_manager
+        let proxy_health = self.proxy_health.clone();
+        proxy_health
             .check(outbounds, url, Some(timeout), force)
             .await
     }
@@ -316,11 +315,11 @@ impl OutboundManager {
     /// configuration is replaced or shut down; handlers keep working for
     /// connections still in flight.
     pub fn stop(&self) {
-        self.proxy_manager.stop();
+        self.proxy_health.stop();
     }
 
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
-        &self.proxy_manager.unified_delay
+        &self.proxy_health.unified_delay
     }
 
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {
@@ -413,7 +412,7 @@ impl OutboundManager {
             DEFAULT_LATENCY_TEST_URL.to_owned(),
             0, // this is a manual HC
             true,
-            self.proxy_manager.clone(),
+            self.proxy_health.clone(),
         );
 
         let pd: ArcProxyProvider =
@@ -496,13 +495,11 @@ impl OutboundManager {
                         },
                         proto.tolerance.unwrap_or_default(),
                         providers,
-                        self.proxy_manager.clone(),
+                        self.proxy_health.clone(),
                     );
 
-                    // url-test 也注册 selector_control, 支持手动锁定节点
-                    // (PUT /proxies/AUTO {"name":"JP01"} 会锁定到JP01,
-                    // 不自动切换) url_test_arc 同时实现
-                    // OutboundHandler 和 SelectorControl
+                    // Also selectable: `PUT /proxies/<group>` pins a node and
+                    // stops the automatic switching.
                     let url_test_arc: Arc<urltest::Handler> = Arc::new(url_test);
                     handlers.insert(
                         proto.name.clone(),
@@ -526,7 +523,7 @@ impl OutboundManager {
                                 },
                             },
                             providers,
-                            self.proxy_manager.clone(),
+                            self.proxy_health.clone(),
                         )),
                     );
                 }
@@ -544,7 +541,7 @@ impl OutboundManager {
                                 strategy: proto.strategy.unwrap_or_default(),
                             },
                             providers,
-                            self.proxy_manager.clone(),
+                            self.proxy_health.clone(),
                         )),
                     );
                 }
@@ -589,7 +586,7 @@ impl OutboundManager {
                                     bandwidth_weight: proto.bandwidth_weight,
                                 },
                                 providers,
-                                self.proxy_manager.clone(),
+                                self.proxy_health.clone(),
                                 cache_store.clone(),
                             )
                             .await,
@@ -635,7 +632,7 @@ impl OutboundManager {
                 check.url.unwrap_or(DEFAULT_LATENCY_TEST_URL).to_owned(),
                 check.interval,
                 check.lazy,
-                self.proxy_manager.clone(),
+                self.proxy_health.clone(),
             );
             let provider: ArcProxyProvider = Arc::new(
                 PlainProvider::new(name.to_owned(), proxies, hc).map_err(|x| {
@@ -672,7 +669,7 @@ impl OutboundManager {
         resolver: ThreadSafeDNSResolver,
         plugins: Plugins,
     ) -> Result<(), Error> {
-        let proxy_manager = &self.proxy_manager;
+        let proxy_health = &self.proxy_health;
         let provider_registry = &mut self.proxy_providers;
         let registry = self.registry.clone();
         // Shared by every provider closure below; cloning a `PathBuf` per
@@ -751,7 +748,7 @@ impl OutboundManager {
                     h => h.as_ref().and_then(|h| h.interval).unwrap_or(300),
                 },
                 health_check.as_ref().and_then(|h| h.lazy).unwrap_or(true),
-                proxy_manager.clone(),
+                proxy_health.clone(),
             );
 
             let provider =
@@ -802,9 +799,7 @@ mod tests {
             dns_resolver: Arc::new(MockClashResolver::new()),
             cache_store: ThreadSafeCacheFile::new("", false),
             cwd: ".".to_owned(),
-            proxy_manager: ProxyManager::for_test(
-                Arc::new(MockClashResolver::new()),
-            ),
+            proxy_health: ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             outbound_registry: Default::default(),
             plugins: Default::default(),
         }
@@ -1119,8 +1114,8 @@ mod tests {
         .unwrap();
 
         for enable in [true, false] {
-            let proxy_manager =
-                ProxyManager::for_test(Arc::new(MockClashResolver::new()));
+            let proxy_health =
+                ProxyHealth::for_test(Arc::new(MockClashResolver::new()));
             let provider = serde_yaml::from_str::<HashMap<String, _>>(&format!(
                 "{{name: p, type: file, path: provider.yaml, health-check: \
                  {{enable: {enable}, interval: 300}}}}"
@@ -1135,14 +1130,14 @@ mod tests {
                     provider.try_into().unwrap(),
                 )]),
                 cwd: dir.path().to_str().unwrap().to_owned(),
-                proxy_manager: proxy_manager.clone(),
+                proxy_health: proxy_health.clone(),
                 ..options()
             })
             .await
             .unwrap();
 
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(proxy_manager.check_round() > 0, enable);
+            assert_eq!(proxy_health.check_round() > 0, enable);
         }
     }
 }

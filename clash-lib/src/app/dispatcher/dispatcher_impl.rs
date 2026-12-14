@@ -1541,7 +1541,7 @@ mod tests {
         use crate::{
             app::{
                 dns::MockClashResolver,
-                remote_content_manager::{ProxyManager, providers},
+                remote_content_manager::{ProxyHealth, providers},
             },
             proxy::{
                 group::{loadbalance, relay, selector, selector::SelectorControl},
@@ -1598,7 +1598,7 @@ mod tests {
                     strategy: Default::default(),
                 },
                 vec![provider.clone()],
-                ProxyManager::for_test(Arc::new(MockClashResolver::new())),
+                ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             ));
             let relay = relay::Handler::new(
                 relay::HandlerOptions::default(),

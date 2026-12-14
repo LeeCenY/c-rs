@@ -2,7 +2,7 @@ use self::docker_runner::RunAndCleanup;
 use crate::{
     app::{
         dispatcher::{BoxedInstrumentedDatagram, InstrumentedStream},
-        remote_content_manager::ProxyManager,
+        remote_content_manager::ProxyHealth,
     },
     proxy::{OutboundHandler, datagram::UdpPacket},
     session::{Session, SocksAddr},
@@ -50,7 +50,7 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
         networks.refresh(true);
 
         trace!("networks: {:?}", networks);
-        // 收集所有有流量的网卡的 IPv4 地址
+        // Interfaces without a MAC address, such as loopback, are skipped.
         let mut active_interfaces = networks
             .iter()
             .filter(|(_, data)| {
@@ -58,7 +58,7 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
             })
             .collect::<Vec<_>>();
 
-        // 按流量排序：优先按发送流量降序，其次按接收流量降序
+        // Busiest first, by bytes sent and then received.
         active_interfaces.sort_by(|a, b| {
             b.1.total_transmitted()
                 .cmp(&a.1.total_transmitted())
@@ -71,13 +71,10 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
                 data
             );
 
-            // 获取该网卡的所有 IP 地址
             for ip_network in data.ip_networks() {
                 let addr = ip_network.addr;
-                // 只添加 IPv4 地址，排除 loopback
                 if addr.is_ipv4() && !addr.is_loopback() {
                     let ip_str = addr.to_string();
-                    // 跳过已存在的 IP
                     if !destination_list.contains(&ip_str) {
                         debug!(
                             "Found IPv4 address on {}: {}",
@@ -450,10 +447,10 @@ pub async fn latency_test(
     handler: Arc<dyn OutboundHandler>,
 ) -> anyhow::Result<(Duration, Duration)> {
     let resolver = config_helper::build_dns_resolver().await?;
-    let proxy_manager = ProxyManager::for_test(resolver.clone());
+    let proxy_health = ProxyHealth::for_test(resolver.clone());
 
     for attempt in 1..=3 {
-        match proxy_manager
+        match proxy_health
             .url_test(
                 handler.clone(),
                 "https://google.com",
