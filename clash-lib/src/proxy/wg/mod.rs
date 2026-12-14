@@ -1,4 +1,5 @@
-use self::{keys::KeyBytes, wireguard::Config};
+pub use self::keys::KeyBytes;
+use self::wireguard::Config;
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
     OutboundType, PlainProxyAPIResponse, utils::RemoteConnector,
@@ -45,9 +46,9 @@ pub struct HandlerOptions {
     pub port: u16,
     pub ip: Ipv4Addr,
     pub ipv6: Option<Ipv6Addr>,
-    pub private_key: String,
-    pub public_key: String,
-    pub pre_shared_key: Option<String>,
+    pub private_key: KeyBytes,
+    pub public_key: KeyBytes,
+    pub pre_shared_key: Option<KeyBytes>,
     pub remote_dns_resolve: bool,
     pub dns: Option<Vec<String>>,
     pub mtu: Option<u16>,
@@ -123,7 +124,14 @@ impl Handler {
         {
             return Ok(inner.clone());
         }
-        let inner = Arc::new(self.build_inner(resolver, sess).await?);
+        // Dialers that form a loop may wait for this lock.
+        let inner = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.build_inner(resolver, sess),
+        )
+        .await
+        .map_err(|_| new_io_error("timed out setting up the wireguard tunnel"))?;
+        let inner = Arc::new(inner?);
         if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
         {
             // Its sockets end with it: only one tunnel can be live.
@@ -168,25 +176,9 @@ impl Handler {
         let connector = self.connector.read().await.clone();
         let wg = wireguard::WireguardTunnel::new(
             Config {
-                private_key: self
-                    .opts
-                    .private_key
-                    .parse::<KeyBytes>()
-                    .unwrap()
-                    .0
-                    .into(),
-                endpoint_public_key: self
-                    .opts
-                    .public_key
-                    .parse::<KeyBytes>()
-                    .unwrap()
-                    .0
-                    .into(),
-                pre_shared_key: self
-                    .opts
-                    .pre_shared_key
-                    .as_ref()
-                    .map(|s| s.parse::<KeyBytes>().unwrap().0.into()),
+                private_key: self.opts.private_key.0.into(),
+                endpoint_public_key: self.opts.public_key.0.into(),
+                pre_shared_key: self.opts.pre_shared_key.map(|key| key.0.into()),
                 remote_endpoint: (server_ip, self.opts.port).into(),
                 source_peer_ip: self.opts.ip,
                 source_peer_ipv6: self.opts.ipv6,
@@ -369,7 +361,7 @@ impl PlainProxyAPIResponse for Handler {
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
         m.insert(
             "public-key".to_owned(),
-            Box::new(self.opts.public_key.clone()) as _,
+            Box::new(self.opts.public_key.to_string()) as _,
         );
         m
     }
@@ -439,10 +431,16 @@ mod tests {
             port: 10002,
             ip: Ipv4Addr::new(10, 13, 13, 2),
             ipv6: None,
-            private_key: "KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI=".to_owned(),
-            public_key: "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig=".to_owned(),
+            private_key: "KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI="
+                .parse()
+                .map_err(anyhow::Error::msg)?,
+            public_key: "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig="
+                .parse()
+                .map_err(anyhow::Error::msg)?,
             pre_shared_key: Some(
-                "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc=".to_owned(),
+                "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc="
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
             ),
             remote_dns_resolve: false,
             dns: None,
