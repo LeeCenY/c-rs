@@ -36,7 +36,7 @@ use crate::{
         net::{OutboundInterface, SocketMark},
     },
     proxy::{
-        AnyStream,
+        AnyStream, Connected,
         datagram::{UdpPacket, is_sink_closed},
         transport::{TLSOptions, TlsClient, Transport},
         utils::RemoteConnector,
@@ -251,6 +251,22 @@ pub struct DialerInner {
     /// Cancelled when the app side of the connection goes away; reads the
     /// host does for the connection then end.
     pub closed: CancellationToken,
+    /// The proxies that carry the plugin's connections. Empty if those differ:
+    /// the host can't tell which one the plugin uses.
+    pub chain: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+}
+
+impl DialerInner {
+    /// Notes the proxies `opened` goes through.
+    pub fn opened<C>(&self, opened: Connected<C>) -> C {
+        let mut chain = self.chain.lock().unwrap_or_else(|e| e.into_inner());
+        match chain.as_mut() {
+            Some(known) if *known != opened.chain => known.clear(),
+            Some(_) => {}
+            None => *chain = Some(opened.chain),
+        }
+        opened.io
+    }
 }
 
 fn check_host(host: &str) -> Result<(), String> {
@@ -431,6 +447,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
+                .map(|opened| d.opened(opened))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
@@ -470,7 +487,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await?;
-            client.proxy_stream(s).await
+            client.proxy_stream(d.opened(s)).await
         }
         .await
         .map_err(|e| e.to_string());
@@ -495,6 +512,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
+                .map(|opened| d.opened(opened))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };

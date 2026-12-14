@@ -409,7 +409,7 @@ impl ClashMcp {
     )]
     async fn get_status(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let snap = to_json(&c.statistics_manager.snapshot().await)?;
+        let snap = to_json(&c.statistics_manager.snapshot())?;
         let (up, down) = c.statistics_manager.now();
         ok(json!({
             "version": VERSION,
@@ -631,7 +631,7 @@ impl ClashMcp {
         &self,
         Parameters(args): Parameters<ListConnectionsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let snap = to_json(&self.comps().statistics_manager.snapshot().await)?;
+        let snap = to_json(&self.comps().statistics_manager.snapshot())?;
         let filter = args.filter.unwrap_or_default();
         let conns = snap["connections"].as_array().cloned().unwrap_or_default();
         let total = conns.len();
@@ -1104,10 +1104,19 @@ impl ClashMcp {
         let c = self.comps();
         let failures = c.statistics_manager.dial_failures();
         let closed = c.statistics_manager.closed_flows_snapshot().await;
-        let clusters =
-            suggest::cluster(&failures, &closed, a.min_failures.unwrap_or(2));
-
         let om = c.outbound_manager.clone();
+        let groups = om.get_groups().await;
+        let relays: Vec<_> = groups
+            .iter()
+            .filter(|g| matches!(g.proto(), OutboundType::Relay))
+            .map(|g| g.name().to_owned())
+            .collect();
+        let clusters = suggest::cluster(
+            &failures,
+            &closed,
+            &relays,
+            a.min_failures.unwrap_or(2),
+        );
         let target = match a.target {
             Some(t) => {
                 om.get_outbound(&t)
@@ -1115,18 +1124,12 @@ impl ClashMcp {
                     .ok_or_else(|| invalid(format!("no proxy named {t}")))?;
                 Some(t)
             }
-            None => {
-                let all = to_json(&om.get_proxies().await)?;
-                all.as_object().and_then(|m| {
-                    let mut names: Vec<_> = m
-                        .iter()
-                        .filter(|(n, p)| *n != "GLOBAL" && p["type"] == "Selector")
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    names.sort();
-                    names.into_iter().next()
-                })
-            }
+            None => groups
+                .iter()
+                .filter(|g| matches!(g.proto(), OutboundType::Selector))
+                .map(|g| g.name().to_owned())
+                .filter(|name| name != "GLOBAL")
+                .min(),
         };
 
         let rules = c.router.get_all_rules();
