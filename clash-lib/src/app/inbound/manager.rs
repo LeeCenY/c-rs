@@ -167,8 +167,8 @@ impl InboundManager {
     }
 
     /// Load and initialise inbound providers (http/file), analogous to
-    /// `OutboundManager::load_proxy_providers`. Should be called once after
-    /// `new()`, before `run_async()`.
+    /// `OutboundManager::load_proxy_providers`. Their listeners start at once,
+    /// so this should be called once, when the configuration is in use.
     pub async fn load_inbound_providers(
         &self,
         cwd: String,
@@ -176,6 +176,9 @@ impl InboundManager {
         dns_resolver: ThreadSafeDNSResolver,
     ) {
         for (name, def) in providers {
+            if self.cancellation_token.is_cancelled() {
+                return;
+            }
             let (vehicle, interval): (
                 Arc<dyn crate::app::remote_content_manager::providers::ProviderVehicle + Send + Sync>,
                 Duration,
@@ -377,31 +380,24 @@ impl InboundManager {
                 }) as BoxFuture<'static, ()>
             };
 
-            match InboundSetProvider::new(name.clone(), interval, vehicle, on_update)
-            {
-                Ok(provider) => {
-                    let provider = Arc::new(provider);
-                    match provider.initialize().await {
-                        Ok(initial_opts) => {
-                            info!(
-                                "inbound provider '{name}' initialised ({} \
-                                 listeners)",
-                                initial_opts.len()
-                            );
-                            self.inbound_providers
-                                .write()
-                                .await
-                                .insert(name, provider);
-                        }
-                        Err(e) => {
-                            error!(provider = %name, "inbound provider init failed: {e}");
-                        }
-                    }
-                }
+            let provider = InboundSetProvider::new(
+                name.clone(),
+                interval,
+                vehicle,
+                on_update,
+                &self.cancellation_token,
+            );
+            match provider.initialize().await {
+                Ok(()) => info!("inbound provider '{name}' initialised"),
+                // Kept without listeners: it retries in the background.
                 Err(e) => {
-                    error!(provider = %name, "failed to create inbound provider: {e}")
+                    error!(provider = %name, "inbound provider init failed: {e}")
                 }
             }
+            self.inbound_providers
+                .write()
+                .await
+                .insert(name, Arc::new(provider));
         }
     }
 
@@ -414,7 +410,12 @@ impl InboundManager {
         allow_lan: AllowLan,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for (opts, entry) in inbound_handlers.write().await.iter_mut() {
+        let mut inbound_handlers = inbound_handlers.write().await;
+        // Checked under the lock: the listeners may have been joined already.
+        if cancellation_token.is_cancelled() {
+            return failures;
+        }
+        for (opts, entry) in inbound_handlers.iter_mut() {
             if entry.handle.is_some() {
                 continue;
             }
