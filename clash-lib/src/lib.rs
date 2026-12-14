@@ -1011,6 +1011,7 @@ async fn create_components(
             dispatcher.clone(),
             authenticator,
             config.listeners,
+            config.general.allow_lan,
             Some(cancellation_token.child_token()),
             Some(dns_resolver.clone()),
         )
