@@ -32,7 +32,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
 use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn};
 
-use crate::app::dns::ThreadSafeDNSResolver;
+use crate::app::dns::{ThreadSafeDNSResolver, normalize_domain};
 
 use super::statistics_manager::Manager;
 
@@ -748,8 +748,16 @@ async fn relay_udp_session<W, R>(
                         orig_map.remove(&k);
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
-                } else if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
-                    plain_domains.insert(orig.clone());
+                } else {
+                    // Forget another spelling the client used before.
+                    if let Some(known) = orig_map.get_mut(&orig)
+                        && known.is_domain()
+                    {
+                        *known = orig.clone();
+                    }
+                    if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
+                        plain_domains.insert(orig.clone());
+                    }
                 }
                 let len = packet.data.len();
                 match remote_w.send(packet).await {
@@ -802,8 +810,11 @@ async fn relay_udp_session<W, R>(
                             sole_orig.as_ref().or(last_orig.as_ref())
                         }
                         SocksAddr::Ip(_) if orig_map.is_empty() => None,
-                        // Proxy didn't echo dst_addr as src.
-                        SocksAddr::Ip(_) => sole_orig.as_ref(),
+                        // Proxy didn't echo dst_addr as src. A client that
+                        // sent to a domain can use the real address.
+                        SocksAddr::Ip(_) => {
+                            sole_orig.as_ref().filter(|orig| !orig.is_domain())
+                        }
                     }
                 });
                 if let Some(orig) = orig {
@@ -838,56 +849,35 @@ pub(crate) async fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
 ) -> Option<SocksAddr> {
-    let dst = match dst {
-        crate::session::SocksAddr::Ip(socket_addr) => {
-            if resolver.fake_ip_enabled() {
-                let ip = socket_addr.ip();
-                if resolver.is_fake_ip_range(ip).await {
-                    trace!("looking up fake ip: {}", socket_addr.ip());
-                    let host = resolver.reverse_lookup(ip).await;
-                    match host {
-                        Some(host) => match (host, socket_addr.port()).try_into() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("invalid domain from reverse lookup: {e}");
-                                return None;
-                            }
-                        },
-                        None => {
-                            debug!("failed to reverse lookup fake ip: {}", ip);
-                            return None;
-                        }
-                    }
-                } else {
-                    (*socket_addr).into()
+    let (host, port) = match dst {
+        SocksAddr::Ip(addr) => {
+            let ip = addr.ip();
+            let host = if resolver.fake_ip_enabled() {
+                if !resolver.is_fake_ip_range(ip).await {
+                    return Some(dst.clone());
                 }
-            } else {
-                trace!("looking up resolve cache ip: {}", socket_addr.ip());
-                match resolver.cached_for(socket_addr.ip()).await {
-                    Some(resolved) => {
-                        match (resolved, socket_addr.port()).try_into() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("invalid domain from resolver cache: {e}");
-                                return None;
-                            }
-                        }
-                    }
-                    _ => (*socket_addr).into(),
-                }
-            }
-        }
-        crate::session::SocksAddr::Domain(host, port) => {
-            match (host.to_owned(), *port).try_into() {
-                Ok(d) => d,
-                Err(e) => {
-                    error!("invalid domain in SocksAddr: {e}");
+                trace!("looking up fake ip: {ip}");
+                let host = resolver.reverse_lookup(ip).await;
+                if host.is_none() {
+                    debug!("failed to reverse lookup fake ip: {ip}");
                     return None;
                 }
-            }
+                host
+            } else {
+                trace!("looking up resolve cache ip: {ip}");
+                resolver.cached_for(ip).await
+            };
+            let Some(host) = host else {
+                return Some(dst.clone());
+            };
+            (normalize_domain(&host), addr.port())
         }
+        SocksAddr::Domain(host, port) => (normalize_domain(host), *port),
     };
-    Some(dst)
+    (host, port)
+        .try_into()
+        .inspect_err(|e| error!("invalid destination domain in {dst}: {e}"))
+        .ok()
 }
 
 /// How long a UDP association may go without a packet in either direction
@@ -1625,6 +1615,16 @@ mod tests {
         let plain = [("b.example:443", ""), ("198.18.0.1:443", "a.example")];
         let domain: SocksAddr = "b.example:443".parse().unwrap();
         assert_eq!(reply_src(&plain, domain.clone()).await, domain);
+        // A domain in another form is mapped back, but not a real address.
+        let mixed_case = [("B.Example:443", "b.example")];
+        assert_eq!(reply_src(&mixed_case, real.clone()).await, real);
+        assert_eq!(
+            reply_src(&mixed_case, domain).await,
+            "B.Example:443".parse().unwrap()
+        );
+        let respelled = [mixed_case[0], ("b.example:443", "")];
+        let domain = SocksAddr::Domain("b.example".into(), 443);
+        assert_eq!(reply_src(&respelled, domain.clone()).await, domain);
         // Also without a fake IP.
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))
@@ -2092,5 +2092,26 @@ mod tests {
         let direct =
             reverse_lookup(&resolver, &SocketAddr::new(real_ip, 443).into()).await;
         assert_eq!(direct, Some(SocketAddr::new(real_ip, 443).into()));
+    }
+
+    #[tokio::test]
+    async fn destination_names_have_one_form() {
+        let mut mock = crate::app::dns::MockClashResolver::new();
+        mock.expect_fake_ip_enabled().return_const(false);
+        mock.expect_cached_for()
+            .returning(|_| Some("B\u{fc}cher.test".to_owned()));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+        let name = |name: &str| SocksAddr::Domain(name.to_owned(), 443);
+        for (dst, expected) in [
+            (name("Example.test."), name("example.test")),
+            (name("b\u{fc}cher.test"), name("xn--bcher-kva.test")),
+            (
+                SocketAddr::from(([192, 0, 2, 1], 443)).into(),
+                name("xn--bcher-kva.test"),
+            ),
+            (name("\u{0}"), name("\u{0}")),
+        ] {
+            assert_eq!(reverse_lookup(&resolver, &dst).await, Some(expected));
+        }
     }
 }
