@@ -655,25 +655,163 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
-async fn invalid_tun_runner() -> TunRunner {
+async fn invalid_tun_components() -> crate::RuntimeComponents {
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
-    let mut cfg =
-        crate::Config::Str("tun: {enable: false, device: 'invalid://test'}".into())
-            .try_parse()
-            .unwrap();
+    let mut cfg = crate::Config::Str(
+        "port: 7890\ntun: {enable: false, device: 'invalid://test'}".into(),
+    )
+    .try_parse()
+    .unwrap();
     // Exercise activation after profile validation has completed.
     cfg.tun.enable = true;
     crate::create_components(cwd.path().into(), "cache.db", cfg, None)
         .await
         .unwrap()
-        .tun_runner
+}
+
+#[cfg(test)]
+async fn start_test_controller(
+    components: Arc<crate::RuntimeComponents>,
+) -> anyhow::Result<(
+    std::net::SocketAddr,
+    reqwest::Client,
+    tokio::task::JoinHandle<crate::Result<()>>,
+)> {
+    use std::{net::TcpListener, sync::RwLock, time::Duration};
+    use tokio::sync::{Mutex, broadcast, mpsc};
+
+    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let api = crate::app::api::ApiRunner::new(
+        crate::config::config::Controller {
+            external_controller: Some(addr.to_string()),
+            ..Default::default()
+        },
+        broadcast::channel(16).0,
+        Arc::new(RwLock::new(components.clone())),
+        Arc::new(Mutex::new(crate::GlobalState {
+            reload_tx: mpsc::channel(1).0,
+            cwd: String::new(),
+            config_path: None,
+        })),
+        crate::app::process::ProcessControl::new(true, None),
+        String::new(),
+        None,
+    );
+    let start = tokio::spawn(async move {
+        crate::start_controller_and_activate(&api, &components).await
+    });
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(reply) =
+                client.get(format!("http://{addr}/version")).send().await
+            {
+                return reply.error_for_status();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok((addr, client, start))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controller_serves_during_tun_start_and_closes_on_failure()
+-> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    // Hold activation at the state lock without opening a real device.
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, _client, start) = start_test_controller(components.clone()).await?;
+    drop(guard);
+    assert!(start.await?.is_err());
+    std::net::TcpListener::bind(addr)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelling_start_releases_the_controller() -> anyhow::Result<()> {
+    use std::{net::TcpListener, time::Duration};
+    let components = Arc::new(invalid_tun_components().await);
+    let _guard = components.tun_runner.state.lock().await;
+    let (addr, _client, start) = start_test_controller(components.clone()).await?;
+    start.abort();
+    assert!(matches!(start.await, Err(e) if e.is_cancelled()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while TcpListener::bind(addr).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn listener_patches_wait_for_activation() -> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, client, start) = start_test_controller(components.clone()).await?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    for body in [
+        format!(r#"{{"port":{port}}}"#),
+        r#"{"bind-address":"127.0.0.1"}"#.into(),
+    ] {
+        let reply = client
+            .patch(format!("http://{addr}/configs"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        assert_eq!(reply.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let manager = &components.inbound_manager;
+    assert_eq!(manager.get_ports().await.port, Some(7890));
+    assert!(manager.get_listeners().await.iter().all(|l| !l.active));
+    drop(guard);
+    assert!(start.await?.is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn restart_is_rejected_during_activation() -> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, client, start) = start_test_controller(components.clone()).await?;
+    let reply = client.post(format!("http://{addr}/restart")).send().await?;
+    drop(guard);
+    assert!(start.await?.is_err());
+    assert_eq!(reply.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn upgrade_is_rejected_during_activation() -> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, client, start) = start_test_controller(components.clone()).await?;
+    // An unsupported channel prevents a real download even if the guard
+    // regresses.
+    let reply = client
+        .post(format!("http://{addr}/upgrade?channel=invalid"))
+        .send()
+        .await?;
+    drop(guard);
+    assert!(start.await?.is_err());
+    assert_eq!(reply.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn finished_tun_task_is_reopened() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let task = tokio::spawn(async { Ok(()) });
     while !task.is_finished() {
         tokio::task::yield_now().await;
@@ -694,7 +832,7 @@ async fn finished_tun_task_is_reopened() {
 #[cfg(test)]
 #[tokio::test]
 async fn interrupted_tun_stop_is_completed_before_reopening() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let cancel = CancellationToken::new();
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async {
@@ -728,7 +866,7 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
 #[cfg(test)]
 #[tokio::test]
 async fn interrupted_tun_cleanup_is_completed_before_reopening() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
     *runner.state.lock().await = TunState::CleaningUp(tokio::spawn(async {
         wait_for_release.await.unwrap();

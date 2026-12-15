@@ -378,13 +378,6 @@ pub async fn start(
     let components =
         create_components(cwd.clone(), cache_name, config, None).await?;
 
-    #[cfg(feature = "tun")]
-    {
-        let activation = components.tun_runner.start().await;
-        components.stop_on_failed_activation(activation).await?;
-    }
-    components.apply_runtime_settings().await;
-
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let process = app::process::ProcessControl::new(
         overrides.standalone,
@@ -413,11 +406,11 @@ pub async fn start(
         Some(stop_token.child_token()),
     ));
 
-    // api_runner is not part of components because it requires components to be
-    // initialized before it can be initialized. start it manually.
-    api_runner.run_async();
-
-    shared_components.read().unwrap().start_listeners();
+    // Keep reloads queued until the initial activation finishes.
+    {
+        let components = shared_components.read().unwrap().clone();
+        start_controller_and_activate(&api_runner, &components).await?;
+    }
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
@@ -617,10 +610,35 @@ pub async fn start(
     Ok(())
 }
 
+async fn start_controller_and_activate(
+    api: &app::api::ApiRunner,
+    components: &RuntimeComponents,
+) -> Result<()> {
+    // Recreating a Wintun adapter can exceed the service manager's
+    // deadline for opening the controller pipe.
+    api.run_async();
+    if let Err(e) = components.activate().await {
+        api.shutdown();
+        let _ = api.join().await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// How long shutting down may take before the process exits regardless. Only
 /// a stuck route command, device or download could take this long.
 const SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+enum Activation {
+    // Providers must wait for the static listeners to start.
+    Starting {
+        cwd: String,
+        providers: HashMap<String, InboundProviderDef>,
+    },
+    Ready,
+    Stopped,
+}
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,
@@ -639,9 +657,7 @@ pub struct RuntimeComponents {
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
-    /// Loaded once the listeners start, with the directory of their files.
-    inbound_providers:
-        std::sync::Mutex<Option<(String, HashMap<String, InboundProviderDef>)>>,
+    activation: std::sync::Mutex<Activation>,
     pub dns_listen: DNSListenAddr,
     pub dns_enabled: bool,
     /// Summary of the loaded config, for config and leak checks.
@@ -649,6 +665,23 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
+    fn is_ready(&self) -> bool {
+        self.activation
+            .lock()
+            .is_ok_and(|state| matches!(*state, Activation::Ready))
+    }
+
+    async fn activate(&self) -> Result<()> {
+        #[cfg(feature = "tun")]
+        {
+            let activation = self.tun_runner.start().await;
+            self.stop_on_failed_activation(activation).await?;
+        }
+        self.apply_runtime_settings().await;
+        self.start_listeners();
+        Ok(())
+    }
+
     async fn stop_on_failed_activation(&self, activation: Result<()>) -> Result<()> {
         if activation.is_err() {
             self.stop_listeners().await;
@@ -689,14 +722,18 @@ impl RuntimeComponents {
     }
 
     fn start_listeners(&self) {
-        self.dns_listener.run_async();
-        self.inbound_manager.run_async();
-        let pending = self
-            .inbound_providers
-            .lock()
-            .ok()
-            .and_then(|mut p| p.take());
-        if let Some((cwd, providers)) = pending {
+        let pending = {
+            let Ok(mut state) = self.activation.lock() else {
+                return;
+            };
+            if !matches!(*state, Activation::Starting { .. }) {
+                return;
+            }
+            self.dns_listener.run_async();
+            self.inbound_manager.run_async();
+            std::mem::replace(&mut *state, Activation::Ready)
+        };
+        if let Activation::Starting { cwd, providers } = pending {
             let manager = self.inbound_manager.clone();
             let resolver = self.dns_resolver.clone();
             tokio::spawn(async move {
@@ -712,6 +749,9 @@ impl RuntimeComponents {
     }
 
     async fn stop_listeners(&self) {
+        if let Ok(mut state) = self.activation.lock() {
+            *state = Activation::Stopped;
+        }
         self.dns_listener.shutdown();
         let _ = self.dns_listener.join().await;
         self.inbound_manager.shutdown();
@@ -1066,10 +1106,10 @@ async fn create_components(
         dispatcher,
         statistics_manager,
         inbound_manager,
-        inbound_providers: std::sync::Mutex::new(Some((
-            cwd.to_string_lossy().to_string(),
-            config.inbound_providers,
-        ))),
+        activation: std::sync::Mutex::new(Activation::Starting {
+            cwd: cwd.to_string_lossy().to_string(),
+            providers: config.inbound_providers,
+        }),
         #[cfg(feature = "tun")]
         tun_runner,
         experimental: config.experimental.unwrap_or_default(),
