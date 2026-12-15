@@ -12,10 +12,7 @@ pub use copy::copy_buf_bidirectional_with_timeout;
 
 use tokio::sync::oneshot::Receiver;
 
-use crate::{
-    app::dispatcher::Tracker,
-    proxy::{AnyStream, ProxyStream},
-};
+use crate::{app::dispatcher::Tracker, proxy::AnyStream};
 
 #[derive(Debug)]
 pub enum CopyBidirectionalError {
@@ -59,7 +56,7 @@ impl From<std::io::Error> for CopyBidirectionalError {
 /// Relays between the client `a` and the outbound `b`, counting into `tracker`,
 /// until both end or `closed` resolves.
 pub async fn copy_bidirectional(
-    mut a: Box<dyn ProxyStream>,
+    mut a: AnyStream,
     mut b: AnyStream,
     tracker: Tracker,
     closed: Receiver<()>,
@@ -68,8 +65,8 @@ pub async fn copy_bidirectional(
     b_to_a_timeout_duration: Duration,
 ) -> Result<(u64, u64), CopyBidirectionalError> {
     let copy = async {
-        // splice when both ends are raw TcpStreams: a socks5/http listener on
-        // one side, a direct outbound on the other
+        // splice when both ends are raw TcpStreams: a socks5 listener on one
+        // side, a direct outbound on the other
         #[cfg(all(target_os = "linux", feature = "zero_copy"))]
         if let Some(a) = a.underlying_socket()
             && let Some(b) = b.underlying_socket()
@@ -111,13 +108,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
-    use crate::{app::dispatcher::StatisticsManager, session::Session};
+    use crate::{
+        app::dispatcher::StatisticsManager, proxy::ProxyStream, session::Session,
+    };
 
     /// Sends 10 bytes up, of which `b` has room for `accepted`, and 3 down,
     /// then closes the connection through the manager.
     async fn count_then_close(
         (mut client, a): (impl ProxyStream, impl ProxyStream + 'static),
-        (b, mut server): (impl ProxyStream + Sync + 'static, impl ProxyStream),
+        (b, mut server): (impl ProxyStream + 'static, impl ProxyStream),
         accepted: u64,
     ) -> anyhow::Result<()> {
         let manager = StatisticsManager::new();
