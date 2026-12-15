@@ -1,8 +1,5 @@
-use super::http::{HttpClient, forces_download};
-use crate::{
-    Error, app::router::rules::geodata::DomainGroupMatcher,
-    common::utils::download_to_temp,
-};
+use super::http_client::{HttpClient, download_to_temp, forces_download};
+use crate::{Error, app::router::rules::geodata::DomainGroupMatcher};
 use geodata_proto::domain::Type;
 use prost::Message;
 use std::{path::Path, time::Duration};

@@ -1,10 +1,7 @@
-use super::http::{HttpClient, forces_download};
+use super::http_client::{HttpClient, download, forces_download};
 use crate::{
     Error,
-    common::{
-        errors::{map_io_error, new_io_error},
-        utils::download,
-    },
+    common::errors::{map_io_error, new_io_error},
 };
 use maxminddb::geoip2;
 use std::{fs, net::IpAddr, path::Path, sync::Arc};
