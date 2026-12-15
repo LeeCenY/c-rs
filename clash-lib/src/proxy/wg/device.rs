@@ -492,16 +492,10 @@ pub struct DeviceManager {
     addr_v6: Option<Ipv6Addr>,
     dns_servers: Vec<SocketAddr>,
 
-    socket_set: Arc<Mutex<SocketSet<'static>>>,
-    socket_pairs: Arc<Mutex<HashMap<SocketHandle, SenderType>>>,
-
-    tcp_port_pool: PortPool,
-    udp_port_pool: PortPool,
-
-    packet_notifier: Arc<Mutex<Receiver<()>>>,
+    socket_pairs: Mutex<HashMap<SocketHandle, SenderType>>,
 
     socket_notifier: Sender<Socket>,
-    socket_notifier_receiver: Arc<Mutex<Receiver<Socket>>>,
+    socket_notifier_receiver: Mutex<Receiver<Socket>>,
 
     /// Woken by TCP sockets with new data, a shutdown, or room to read.
     kick: Arc<Notify>,
@@ -515,14 +509,7 @@ impl DeviceManager {
         addr: Ipv4Addr,
         addr_v6: Option<Ipv6Addr>,
         dns_servers: Vec<SocketAddr>,
-        packet_notifier: Receiver<()>,
     ) -> Self {
-        let socket_set = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
-        let socket_pairs = Arc::new(Mutex::new(HashMap::new()));
-
-        let tcp_port_pool = PortPool::new();
-        let udp_port_pool = PortPool::new();
-
         let (socket_notifier, socket_notifier_receiver) =
             tokio::sync::mpsc::channel(1024);
 
@@ -531,16 +518,10 @@ impl DeviceManager {
             addr_v6,
             dns_servers,
 
-            socket_set,
-            socket_pairs,
-
-            tcp_port_pool,
-            udp_port_pool,
-
-            packet_notifier: Arc::new(Mutex::new(packet_notifier)),
+            socket_pairs: Default::default(),
 
             socket_notifier,
-            socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
+            socket_notifier_receiver: Mutex::new(socket_notifier_receiver),
 
             kick: Arc::new(Notify::new()),
 
@@ -577,6 +558,8 @@ impl DeviceManager {
         pending.close();
         // Also takes registrations that were mid-send when it closed.
         while pending.recv().await.is_some() {}
+        // `poll_sockets` takes these two locks in the other order.
+        drop(pending);
         self.socket_pairs.lock().await.clear();
     }
 
@@ -596,7 +579,12 @@ impl DeviceManager {
         }
     }
 
-    pub async fn poll_sockets(&self, mut device: VirtualIpDevice) {
+    /// `packet_notifier` signals that `device` received packets.
+    pub async fn poll_sockets(
+        &self,
+        mut device: VirtualIpDevice,
+        mut packet_notifier: Receiver<()>,
+    ) {
         let mut config = Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
 
@@ -611,6 +599,9 @@ impl DeviceManager {
 
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp_port_pool = PortPool::new();
+        let mut udp_port_pool = PortPool::new();
         let mut udp_queue: HashMap<SocketHandle, UdpLocal> = HashMap::new();
         let mut next_generation: u64 = 0;
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
@@ -619,10 +610,7 @@ impl DeviceManager {
         let mut next_poll = NextPoll::Now;
 
         loop {
-            let mut sockets = self.socket_set.lock().await;
             let mut socket_pairs = self.socket_pairs.lock().await;
-
-            let mut packet_notifier = self.packet_notifier.lock().await;
             let mut socket_notifier_receiver =
                 self.socket_notifier_receiver.lock().await;
 
@@ -647,7 +635,7 @@ impl DeviceManager {
                                 warn!("wireguard: no ipv6 address configured, dropping tcp connection to {}", remote);
                                 continue;
                             };
-                            let local_port = match self.tcp_port_pool.next().await {
+                            let local_port = match tcp_port_pool.next() {
                                 Ok(port) => port,
                                 Err(e) => {
                                     warn!("wireguard: dropping tcp connection to {}: {}", remote, e);
@@ -656,7 +644,7 @@ impl DeviceManager {
                             };
                             if let Err(e) = socket.connect(iface.context(), remote, (local_ip, local_port)) {
                                 warn!("wireguard: failed to connect to {}: {}", remote, e);
-                                self.release_ephemeral_tcp_port(local_port).await;
+                                tcp_port_pool.release(local_port);
                                 continue;
                             }
 
@@ -838,7 +826,7 @@ impl DeviceManager {
                                                         (IpAddr::V6(_), Some(v6)) => v6.into(),
                                                         _ => self.addr.into(),
                                                     };
-                                                    let local_port = match self.udp_port_pool.next().await {
+                                                    let local_port = match udp_port_pool.next() {
                                                         Ok(port) => port,
                                                         Err(e) => {
                                                             warn!("wireguard: dropping udp packet to {}: {}", ip, e);
@@ -848,7 +836,7 @@ impl DeviceManager {
                                                     if let Err(e) = socket.bind((local_addr, local_port)) {
                                                         // The next packet retries the bind.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
-                                                        self.release_ephemeral_udp_port(local_port).await;
+                                                        udp_port_pool.release(local_port);
                                                         continue;
                                                     }
                                                     bound_ports.insert(*handle, local_port);
@@ -878,9 +866,6 @@ impl DeviceManager {
                         };
                     }
 
-                    let mut tcp_port_to_release = Vec::new();
-                    let mut udp_port_to_release = Vec::new();
-
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
                             SenderType::Tcp(pipe) => {
@@ -889,7 +874,7 @@ impl DeviceManager {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
-                                        tcp_port_to_release.push(port);
+                                        tcp_port_pool.release(port);
                                     }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
@@ -910,7 +895,7 @@ impl DeviceManager {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
-                                        udp_port_to_release.push(port);
+                                        udp_port_pool.release(port);
                                     }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
@@ -924,13 +909,6 @@ impl DeviceManager {
                             }
                         }
                     });
-
-                    for port in tcp_port_to_release {
-                        self.release_ephemeral_tcp_port(port).await;
-                    }
-                    for port in udp_port_to_release {
-                        self.release_ephemeral_udp_port(port).await;
-                    }
 
                     let pipe_delay = pipe_deadline.map(|d| d - timestamp);
                     let delay = match (iface.poll_delay(timestamp, &sockets), pipe_delay) {
@@ -950,14 +928,6 @@ impl DeviceManager {
                 }
             }
         }
-    }
-
-    async fn release_ephemeral_tcp_port(&self, port: u16) {
-        self.tcp_port_pool.release(port).await;
-    }
-
-    async fn release_ephemeral_udp_port(&self, port: u16) {
-        self.udp_port_pool.release(port).await;
     }
 
     fn new_client_socket() -> tcp::Socket<'static> {
@@ -1147,9 +1117,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_tunnel_ends_its_sockets() {
-        let (_notify, packets) = tokio::sync::mpsc::channel(1);
-        let manager =
-            DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![], packets);
+        let manager = DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]);
         let remote = "192.0.2.1:80".parse().unwrap();
         let mut before = manager.new_tcp_socket(remote).await;
         manager.close().await;
@@ -1166,9 +1134,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_tunnel_ends_its_udp_sockets() {
-        let (_notify, packets) = tokio::sync::mpsc::channel(1);
-        let manager =
-            DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![], packets);
+        let manager = DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]);
         let mut before = manager.new_udp_socket(no_lookups()).await;
         manager.close().await;
         let mut after = manager.new_udp_socket(no_lookups()).await;
@@ -1603,15 +1569,11 @@ mod tests {
         let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
         let (notifier, notified) = tokio::sync::mpsc::channel(1);
         let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
-        let manager = Arc::new(DeviceManager::new(
-            Ipv4Addr::new(10, 0, 0, 2),
-            None,
-            vec![],
-            notified,
-        ));
+        let manager =
+            Arc::new(DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]));
         let poller = tokio::spawn({
             let manager = manager.clone();
-            async move { manager.poll_sockets(device).await }
+            async move { manager.poll_sockets(device, notified).await }
         });
         let peer = tokio::spawn(echo_peer(from_device, to_device));
 
@@ -1658,13 +1620,12 @@ mod tests {
         let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
         let (notifier, notified) = tokio::sync::mpsc::channel(1);
         let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
-        let manager = Arc::new(DeviceManager::new(
-            Ipv4Addr::new(10, 0, 0, 2),
-            None,
-            vec![],
-            notified,
-        ));
-        let poller = tokio::spawn(async move { manager.poll_sockets(device).await });
+        let manager =
+            Arc::new(DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]));
+        let poller =
+            tokio::spawn(
+                async move { manager.poll_sockets(device, notified).await },
+            );
 
         drop(to_device);
         tokio::time::timeout(Duration::from_secs(5), poller)
@@ -1701,11 +1662,10 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 2),
             None,
             vec!["10.0.0.1:53".parse().unwrap()],
-            notified,
         ));
         let poller = tokio::spawn({
             let manager = manager.clone();
-            async move { manager.poll_sockets(device).await }
+            async move { manager.poll_sockets(device, notified).await }
         });
         let peer = tokio::spawn(echo_peer(from_device, to_device));
 
@@ -1753,11 +1713,10 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 2),
             None,
             dns_servers,
-            notified,
         ));
         let poller = tokio::spawn({
             let manager = manager.clone();
-            async move { manager.poll_sockets(device).await }
+            async move { manager.poll_sockets(device, notified).await }
         });
         let peer = tokio::spawn(echo_peer(from_device, to_device));
         (manager, poller, peer)

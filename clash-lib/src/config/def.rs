@@ -11,7 +11,13 @@ use crate::{
 use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::HashMap, fmt::Display, path::PathBuf, str::FromStr};
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    path::PathBuf,
+    str::FromStr,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 const DEFAULT_ROUTE_TABLE: u32 = 2468;
 pub(crate) const DEFAULT_DISABLE_KEEP_ALIVE: bool =
@@ -159,6 +165,21 @@ pub enum RunMode {
     Rule,
     #[serde(alias = "Direct")]
     Direct,
+}
+
+impl RunMode {
+    /// Reads the mode that [`Self::store`] put in `cell`.
+    pub(crate) fn load(cell: &AtomicU8) -> Self {
+        match cell.load(Ordering::Relaxed) {
+            v if v == Self::Global as u8 => Self::Global,
+            v if v == Self::Direct as u8 => Self::Direct,
+            _ => Self::Rule,
+        }
+    }
+
+    pub(crate) fn store(self, cell: &AtomicU8) {
+        cell.store(self as u8, Ordering::Relaxed);
+    }
 }
 
 impl Display for RunMode {
@@ -1074,8 +1095,17 @@ mod tests {
     ))]
     use crate::config::internal::proxy::OutboundProxyProtocol;
 
-    use super::{Config, RuleProviderDef};
+    use super::{AtomicU8, Config, RuleProviderDef, RunMode};
     use crate::config::internal::listener::InboundProviderDef;
+
+    #[test]
+    fn run_mode_survives_an_atomic() {
+        let cell = AtomicU8::new(0);
+        for mode in [RunMode::Global, RunMode::Rule, RunMode::Direct] {
+            mode.store(&cell);
+            assert!(RunMode::load(&cell) == mode);
+        }
+    }
 
     #[test]
     fn parse_simple() {

@@ -13,7 +13,6 @@ use axum::{
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Mutex;
 
 use crate::{
     ConfigCommand, GlobalState, RuntimeComponents,
@@ -42,12 +41,12 @@ struct DnsListenInfo {
 #[derive(Clone)]
 struct ConfigState {
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<Mutex<GlobalState>>,
+    global_state: Arc<GlobalState>,
 }
 
 pub fn routes(
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<Mutex<GlobalState>>,
+    global_state: Arc<GlobalState>,
 ) -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -60,19 +59,21 @@ pub fn routes(
         })
 }
 
-pub fn geo_routes(global_state: Arc<Mutex<GlobalState>>) -> Router<Arc<AppState>> {
+pub fn geo_routes(global_state: Arc<GlobalState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/configs/geo", axum::routing::post(update_geo))
         .route("/upgrade/geo", axum::routing::post(update_geo))
         .with_state(global_state)
 }
 
-async fn update_geo(
-    State(global): State<Arc<Mutex<GlobalState>>>,
-) -> impl IntoResponse {
-    let tx = global.lock().await.reload_tx.clone();
+async fn update_geo(State(global): State<Arc<GlobalState>>) -> impl IntoResponse {
     let (done, wait) = tokio::sync::oneshot::channel();
-    let result = if tx.send(ConfigCommand::UpdateGeo(done)).await.is_ok() {
+    let result = if global
+        .reload_tx
+        .send(ConfigCommand::UpdateGeo(done))
+        .await
+        .is_ok()
+    {
         wait.await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
     } else {
@@ -92,7 +93,7 @@ async fn update_geo(
 
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let components = state.components.read().unwrap().clone();
-    let run_mode = components.dispatcher.get_mode().await;
+    let run_mode = components.dispatcher.get_mode();
     let inbound_manager = components.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;
@@ -176,11 +177,11 @@ async fn update_configs(
     State(state): State<ConfigState>,
     Json(req): Json<UpdateConfigRequest>,
 ) -> impl IntoResponse {
-    // Extract only what we need, then drop the lock before the async reload.
-    let (reload_tx, cwd, config_path) = {
-        let g = state.global_state.lock().await;
-        (g.reload_tx.clone(), g.cwd.clone(), g.config_path.clone())
-    };
+    let GlobalState {
+        reload_tx,
+        cwd,
+        config_path,
+    } = &*state.global_state;
 
     // Dashboards send both fields empty to reload the current config file.
     let payload = req.payload.filter(|p| !p.trim().is_empty());
@@ -201,7 +202,7 @@ async fn update_configs(
                 return (StatusCode::BAD_REQUEST, "config path must be relative")
                     .into_response();
             } else {
-                Path::new(&cwd).join(p)
+                Path::new(cwd).join(p)
             };
             if !path.exists() {
                 return (
@@ -222,7 +223,7 @@ async fn update_configs(
 
         // Empty path or no path: reload from the startup config file.
         _ => match config_path {
-            Some(p) => crate::Config::File(p),
+            Some(p) => crate::Config::File(p.clone()),
             None => {
                 return (StatusCode::BAD_REQUEST, "no path or payload provided")
                     .into_response();
@@ -361,7 +362,7 @@ async fn patch_configs(
     // Apply mode change before restarting listeners so that new connections
     // established after the restart immediately use the updated mode.
     if let Some(mode) = payload.mode {
-        components.dispatcher.set_mode(mode).await;
+        components.dispatcher.set_mode(mode);
     }
 
     let restart = if need_restart {

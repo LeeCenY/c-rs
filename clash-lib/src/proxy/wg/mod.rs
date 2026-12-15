@@ -88,7 +88,7 @@ pub struct Handler {
     /// endpoint per peer key, so two tunnels would steal each other's replies.
     inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
 
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -173,8 +173,8 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
 
-        let connector = self.connector.read().await.clone();
-        let mut wg = wireguard::WireguardTunnel::new(
+        let connector = self.connector.get().cloned();
+        let (mut wg, rx) = wireguard::WireguardTunnel::new(
             Config {
                 private_key: self.opts.private_key.0.into(),
                 endpoint_public_key: self.opts.public_key.0.into(),
@@ -190,7 +190,6 @@ impl Handler {
                 },
             },
             recv_pair.0,
-            send_pair.1,
             resolver.clone(),
             connector,
             sess,
@@ -200,7 +199,7 @@ impl Handler {
 
         let dialer_chain = std::mem::take(&mut wg.dialer_chain);
         let wg_handle = tokio::spawn(async move {
-            wg.start_polling().await;
+            wg.start_polling(rx, send_pair.1).await;
         });
 
         // use to notify the device manager to poll sockets
@@ -233,12 +232,13 @@ impl Handler {
             } else {
                 vec![]
             },
-            packet_notifier.1,
         ));
 
         let device_manager_clone = device_manager.clone();
         let device_manager_handle = tokio::spawn(async move {
-            device_manager_clone.poll_sockets(device).await;
+            device_manager_clone
+                .poll_sockets(device, packet_notifier.1)
+                .await;
         });
 
         Ok(Inner {
