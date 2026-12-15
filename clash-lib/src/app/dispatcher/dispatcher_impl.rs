@@ -2,7 +2,7 @@ use super::Tracker;
 use crate::{
     app::{
         dns::ClashResolver,
-        net::{DEFAULT_OUTBOUND_INTERFACE, get_interface_by_name},
+        net::{SharedOutboundInterface, get_interface_by_name},
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
@@ -57,6 +57,9 @@ pub struct Dispatcher {
     manager: Arc<Manager>,
     dial_failures: DialFailures,
     tcp_buffer_size: usize,
+    /// For sessions that no rule binds to another interface. The dispatcher
+    /// after a reload shares it.
+    default_interface: SharedOutboundInterface,
 }
 
 impl Debug for Dispatcher {
@@ -73,8 +76,10 @@ impl Dispatcher {
         mode: RunMode,
         statistics_manager: Arc<Manager>,
         tcp_buffer_size: Option<usize>,
+        default_interface: SharedOutboundInterface,
     ) -> Self {
         Self {
+            default_interface,
             outbound_manager,
             router,
             resolver,
@@ -100,6 +105,21 @@ impl Dispatcher {
         RunMode::load(&self.mode)
     }
 
+    pub(crate) fn default_interface(&self) -> &SharedOutboundInterface {
+        &self.default_interface
+    }
+
+    /// A session to dial `destination` through a chosen outbound.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn internal_session(&self, destination: SocksAddr) -> Session {
+        Session {
+            typ: crate::session::Type::Http,
+            destination,
+            iface: self.default_interface.read().await.clone(),
+            ..Default::default()
+        }
+    }
+
     /// Dial a connection originating in the core using the active routing
     /// policy.
     pub(crate) async fn connect_internal(
@@ -111,6 +131,7 @@ impl Dispatcher {
             self.get_mode(),
             &self.router,
             &self.outbound_manager,
+            &self.default_interface,
             None,
         )
         .await
@@ -148,6 +169,7 @@ impl Dispatcher {
             mode,
             &self.router,
             &self.outbound_manager,
+            &self.default_interface,
             proxy,
         )
         .await
@@ -302,6 +324,7 @@ impl Dispatcher {
         let mode = self.mode.clone();
         let manager = self.manager.clone();
         let dial_failures = self.dial_failures.clone();
+        let default_interface = self.default_interface.clone();
 
         #[rustfmt::skip]
         /*
@@ -431,6 +454,7 @@ impl Dispatcher {
                     mode,
                     &router,
                     &resolver,
+                    &default_interface,
                     proxy.as_deref(),
                 ));
                 // Most rules need no lookup, so they never take a place here.
@@ -477,9 +501,11 @@ async fn select_outbound<'a>(
     mode: RunMode,
     router: &'a ArcRouter,
     mgr: &ThreadSafeOutboundManager,
+    default_interface: &SharedOutboundInterface,
     proxy: Option<&str>,
 ) -> Option<(String, AnyOutboundHandler, Option<&'a RuleEntry>)> {
-    let (outbound_name, rule) = route_session(sess, mode, router, proxy).await;
+    let (outbound_name, rule) =
+        route_session(sess, mode, router, default_interface, proxy).await;
     let handler = outbound_handler(mgr, &outbound_name, proxy.is_some()).await?;
     Some((outbound_name, handler, rule))
 }
@@ -490,6 +516,7 @@ async fn route_session<'a>(
     sess: &mut Session,
     mode: RunMode,
     router: &'a ArcRouter,
+    default_interface: &SharedOutboundInterface,
     proxy: Option<&str>,
 ) -> (String, Option<&'a RuleEntry>) {
     let (outbound_name, rule) = match (proxy, mode) {
@@ -512,7 +539,7 @@ async fn route_session<'a>(
     // Sessions from the proxy listeners carry no interface: in TUN mode
     // their outbound traffic would otherwise enter the TUN again.
     if sess.iface.is_none() {
-        sess.iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
+        sess.iface = default_interface.read().await.clone();
     }
     let outbound_name = outbound_name.to_string();
 
@@ -612,6 +639,7 @@ async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
 
 /// Builds the session for a new UDP flow and routes it. `dest` is the
 /// flow's logical destination (fake IPs reversed to their domain).
+#[allow(clippy::too_many_arguments)]
 async fn route_udp_flow(
     base: &Session,
     flow: RouteKey,
@@ -619,6 +647,7 @@ async fn route_udp_flow(
     mode: RunMode,
     router: &ArcRouter,
     resolver: &ThreadSafeDNSResolver,
+    default_interface: &SharedOutboundInterface,
     proxy: Option<&str>,
 ) -> (RouteKey, CachedRoute) {
     let mut sess = base.clone();
@@ -644,7 +673,8 @@ async fn route_udp_flow(
     sess.destination = dest.clone();
     sess.inbound_user = flow.inbound_user.clone();
 
-    let (outbound_name, rule) = route_session(&mut sess, mode, router, proxy).await;
+    let (outbound_name, rule) =
+        route_session(&mut sess, mode, router, default_interface, proxy).await;
     let rule = rule.and_then(|rule| router.rule_index(rule));
     let route = CachedRoute {
         mode,
@@ -1971,6 +2001,7 @@ mod tests {
             RunMode::Rule,
             Manager::new(),
             None,
+            Default::default(),
         );
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
@@ -2026,6 +2057,53 @@ mod tests {
         });
         assert_eq!(received().await?, "slow 1");
         assert_eq!(received().await?, "slow 2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
+        use crate::app::{
+            dns::MockClashResolver,
+            net::{InterfaceInfo, OutboundInterface},
+            router::Router,
+        };
+
+        let iface = |index: u32| {
+            Some(OutboundInterface::Explicit(InterfaceInfo {
+                name: index.to_string(),
+                addr_v4: None,
+                netmask_v4: None,
+                broadcast_v4: None,
+                addr_v6: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                index,
+                mac_addr: None,
+            }))
+        };
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let router: ArcRouter = Arc::new(Router::new(
+            vec![],
+            HashMap::new(),
+            resolver,
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )?);
+        let default = SharedOutboundInterface::default();
+        let route = async |iface| {
+            let mut sess = Session {
+                iface,
+                ..Default::default()
+            };
+            route_session(&mut sess, RunMode::Direct, &router, &default, None).await;
+            sess.iface.map(|iface| iface.index)
+        };
+        assert_eq!(route(None).await, None);
+        *default.write().await = iface(1);
+        assert_eq!(route(None).await, Some(1));
+        assert_eq!(route(iface(2)).await, Some(2));
         Ok(())
     }
 

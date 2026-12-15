@@ -520,3 +520,41 @@ fn start_and_stop() {
 
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<()> {
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    crate::setup_default_crypto_provider();
+    let cwd = tempfile::tempdir()?;
+    let name = NetworkInterface::show()?
+        .into_iter()
+        .find(|iface| !iface.addr.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("no interface with an address"))?
+        .name;
+    let load = async |config: &str, active: Option<&super::RuntimeComponents>| {
+        let config = Config::Str(config.into()).try_parse()?;
+        super::create_components(cwd.path().into(), "cache.db", config, active).await
+    };
+    let used = async |components: &super::RuntimeComponents| {
+        let interface = components.dispatcher.default_interface().read().await;
+        interface.as_ref().map(|iface| iface.name.clone())
+    };
+
+    let first = load("mode: rule", None).await?;
+    first.apply_runtime_settings().await;
+    let bound = format!("interface: '{name}'");
+    let other_instance = load(&bound, None).await?;
+    assert_eq!(used(&other_instance).await.as_ref(), Some(&name));
+    let second = load(&bound, Some(&first)).await?;
+    assert_eq!(used(&first).await, None, "not active yet");
+
+    second.apply_runtime_settings().await;
+    assert_eq!(used(&first).await.as_ref(), Some(&name));
+    assert_eq!(used(&second).await.as_ref(), Some(&name));
+
+    let third = load("mode: rule", Some(&second)).await?;
+    third.apply_runtime_settings().await;
+    assert_eq!(used(&first).await, None);
+    assert_eq!(used(&other_instance).await.as_ref(), Some(&name));
+    Ok(())
+}

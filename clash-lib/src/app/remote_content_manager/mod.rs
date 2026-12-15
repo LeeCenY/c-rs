@@ -191,15 +191,10 @@ fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
 }
 
 impl ProxyHealth {
-    /// Without a routing mark, on the default interface.
+    /// Without a routing mark or an interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
-        Self::new(
-            dns_resolver,
-            None,
-            false,
-            crate::app::net::DEFAULT_OUTBOUND_INTERFACE.clone(),
-        )
+        Self::new(dns_resolver, None, false, Default::default())
     }
 
     pub(crate) fn new(
