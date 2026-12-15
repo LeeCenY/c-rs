@@ -111,6 +111,18 @@ impl OutboundManager {
         let provider_registry = HashMap::new();
         let selector_control = HashMap::new();
 
+        // Before the providers load, which writes their caches.
+        if let Some(group) = groups.iter().find(|group| {
+            group.proxies().is_some_and(|x| !x.is_empty())
+                && proxy_providers.contains_key(group.name())
+        }) {
+            return Err(Error::InvalidConfig(format!(
+                "proxy group `{}` lists `proxies`, so it can't have the same name \
+                 as a proxy provider: rename one of them",
+                group.name()
+            )));
+        }
+
         let mut m = Self {
             registry: outbound_registry,
             proxy_health,
@@ -991,6 +1003,45 @@ mod tests {
             .update()
             .await?;
         assert!(dialled().await.is_empty());
+        Ok(())
+    }
+
+    /// The provider of a group's own `proxies` used to replace the configured
+    /// one, whose proxies then disappeared.
+    #[tokio::test]
+    async fn group_with_proxies_cannot_take_the_name_of_a_provider()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, "proxies: [{name: node, type: direct}]")?;
+        let names = |x: &[&str]| x.iter().map(|x| x.to_string()).collect();
+        let load = async |proxies: &[&str], uses: &[&str]| {
+            let definition = serde_yaml::from_str(&format!(
+                "{{name: same, type: file, path: '{}', health-check: {{enable: \
+                 false}}}}",
+                path.display()
+            ))?;
+            let mgr = OutboundManager::new(OutboundManagerOptions {
+                plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+                proxy_providers: HashMap::from([("same".to_owned(), definition)]),
+                groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: "same".to_owned(),
+                    proxies: Some(names(proxies)),
+                    use_provider: Some(names(uses)),
+                    ..Default::default()
+                })],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..options()
+            })
+            .await?;
+            anyhow::Ok(mgr.get_outbound("node").await.is_some())
+        };
+
+        assert!(load(&[], &["same"]).await?);
+        for uses in [&["same"][..], &[]] {
+            let error = load(&[PROXY_DIRECT], uses).await;
+            assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
+        }
         Ok(())
     }
 
