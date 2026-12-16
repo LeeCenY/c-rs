@@ -6,7 +6,7 @@ use tracing::debug;
 
 use crate::{
     proxy::{datagram::UdpPacket, utils::ToCanonical},
-    session::{SocksAddr, SocksAddrType},
+    session::SocksAddr,
 };
 
 /// Trojan UDP frame: `addr | u16 len | CRLF | payload`.
@@ -85,21 +85,8 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
     let Some(&atyp) = buf.first() else {
         return Ok(None);
     };
-    let addr_len = match atyp {
-        SocksAddrType::V4 => 1 + 4 + 2,
-        SocksAddrType::V6 => 1 + 16 + 2,
-        SocksAddrType::DOMAIN => {
-            let Some(&domain_len) = buf.get(1) else {
-                return Ok(None);
-            };
-            1 + 1 + domain_len as usize + 2
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid trojan udp address type: {atyp}"),
-            ));
-        }
+    let Some(addr_len) = SocksAddr::encoded_len(atyp, buf)? else {
+        return Ok(None);
     };
     let header_len = addr_len + 2 + 2;
     if buf.len() < header_len {

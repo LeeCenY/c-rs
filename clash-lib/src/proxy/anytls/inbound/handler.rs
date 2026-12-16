@@ -11,13 +11,14 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
-use super::user::UserMap;
+use super::{datagram::UotCodec, user::UserMap};
 use crate::{
     Dispatcher,
     common::socket_mark::SocketMark,
     proxy::{
         AnyStream,
-        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, new_datagram, session},
+        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, session},
+        datagram::FramedDatagram,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -97,6 +98,17 @@ fn current_user(
     users.borrow().get(hash).cloned()
 }
 
+/// Waits until [`current_user`] is no longer `user`.
+async fn revoked(
+    mut users: watch::Receiver<Arc<UserMap>>,
+    hash: [u8; 32],
+    user: String,
+) {
+    let _ = users
+        .wait_for(|users| users.get(&hash) != Some(&user))
+        .await;
+}
+
 /// What the streams of all connections share.
 #[derive(Clone)]
 pub(super) struct Inbound {
@@ -144,6 +156,7 @@ impl Inbound {
                 debug!("anytls inbound: {src_addr} is no longer allowed");
                 return false;
             };
+            let revoked = revoked(self.users.clone(), hash, user.clone());
             let sess = Session {
                 typ: Type::Anytls,
                 source: src_addr,
@@ -153,7 +166,8 @@ impl Inbound {
             };
             let dispatcher = self.dispatcher.clone();
             tokio::spawn(async move {
-                if let Err(err) = handle_stream(stream, sess, &dispatcher).await {
+                let handled = handle_stream(stream, sess, &dispatcher, revoked);
+                if let Err(err) = handled.await {
                     debug!("anytls inbound stream from {src_addr} failed: {err}");
                 }
             });
@@ -167,37 +181,53 @@ async fn handle_stream(
     mut stream: AnyStream,
     mut sess: Session,
     dispatcher: &Dispatcher,
+    revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    (sess.network, sess.destination) =
-        timeout(HANDSHAKE_TIMEOUT, read_destination(&mut stream)).await??;
+    let request = read_request(&mut stream, &sess);
+    let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
+    sess.destination = destination;
+    if udp.is_some() {
+        sess.network = Network::Udp;
+    }
     debug!("anytls inbound accepted {sess}");
 
-    if sess.network == Network::Udp {
-        let datagram = new_datagram(stream, sess.destination.clone());
-        let _ = dispatcher.dispatch_datagram(sess, Box::new(datagram)).await;
+    if let Some(codec) = udp {
+        let datagram = FramedDatagram::new(stream, codec, "anytls inbound");
+        // Its packets may go to new destinations, so it ends with the user.
+        tokio::select! {
+            () = dispatcher.datagram_session(sess, Box::new(datagram), None) => {}
+            () = revoked => {}
+        }
     } else {
         dispatcher.dispatch_stream(sess, stream).await;
     }
     Ok(())
 }
 
-async fn read_destination(
+/// The destination of a stream, and the codec of its packets if it is UDP.
+async fn read_request(
     stream: &mut AnyStream,
-) -> io::Result<(Network, SocksAddr)> {
+    sess: &Session,
+) -> io::Result<(SocksAddr, Option<UotCodec>)> {
     let destination = SocksAddr::read_from(stream).await?;
     if destination.host() != UDP_OVER_TCP_V2_MAGIC_HOST {
-        return Ok((Network::Tcp, destination));
+        return Ok((destination, None));
     }
     // UDP over TCP v2: `isConnect | destination`.
-    if stream.read_u8().await? != 1 {
-        return Err(io::Error::other("UDP over TCP needs the connect mode"));
-    }
-    Ok((Network::Udp, SocksAddr::read_from(stream).await?))
+    let is_connect = stream.read_u8().await? != 0;
+    let destination = SocksAddr::read_from(stream).await?;
+    let codec = UotCodec {
+        user: sess.inbound_user.clone(),
+        source: sess.source.into(),
+        destination: is_connect.then(|| destination.clone()),
+    };
+    Ok((destination, Some(codec)))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::proxy::anytls::inbound::tls::build_tls_acceptor;
+    use futures::FutureExt;
     use sha2::Digest;
     use std::sync::Arc;
     use tokio::{
@@ -210,19 +240,27 @@ mod tests {
         crate::setup_default_crypto_provider();
     }
 
-    #[test]
-    fn sessions_end_with_their_user_and_listener() {
+    #[tokio::test]
+    async fn sessions_end_with_their_user_and_listener() {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (sender, users) = tokio::sync::watch::channel(map.clone());
         let user = || super::current_user(&users, &hash);
+        let revoked = || super::revoked(users.clone(), hash, "user".to_owned());
         assert_eq!(user().as_deref(), Some("user"));
+        assert!(revoked().now_or_never().is_none());
         sender.send_replace(Default::default());
         assert_eq!(user(), None);
+        revoked().await;
+        let renamed = super::UserMap::from([(hash, "other".to_owned())]);
+        sender.send_replace(Arc::new(renamed));
+        revoked().await;
         sender.send_replace(map);
         assert_eq!(user().as_deref(), Some("user"));
+        let waiting = revoked();
         drop(sender);
         assert_eq!(user(), None);
+        waiting.await;
     }
 
     /// Tests that unauthenticated connections are forwarded to the fallback

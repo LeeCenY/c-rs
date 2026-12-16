@@ -177,6 +177,19 @@ impl SocksAddr {
         }
     }
 
+    /// The encoded size of the address of type `atyp` at the start of `buf`.
+    /// `None` until enough is buffered to tell.
+    pub(crate) fn encoded_len(atyp: u8, buf: &[u8]) -> io::Result<Option<usize>> {
+        Ok(match atyp {
+            SocksAddrType::V4 => Some(1 + 4 + 2),
+            SocksAddrType::V6 => Some(1 + 16 + 2),
+            SocksAddrType::DOMAIN => buf
+                .get(1)
+                .map(|&domain_len| 1 + 1 + domain_len as usize + 2),
+            _ => return Err(invalid_atyp()),
+        })
+    }
+
     pub fn peek_read(buf: &[u8]) -> io::Result<Self> {
         let mut cur = io::Cursor::new(buf);
         Self::peek_cursor(&mut cur)
