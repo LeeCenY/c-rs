@@ -422,11 +422,13 @@ pub struct OutboundAnytls {
     /// Parsed for config compatibility; currently not applied by the runtime.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds between checks for idle sessions. 30 by default and for values
+    /// up to 5.
     pub idle_session_check_interval: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds before an idle session is closed. 30 by default and for values
+    /// up to 5.
     pub idle_session_timeout: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Idle sessions to keep after the timeout. 0 by default.
     pub min_idle_session: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
