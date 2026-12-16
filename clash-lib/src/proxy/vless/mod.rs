@@ -255,8 +255,8 @@ mod tests {
     use crate::{
         proxy::{
             transport::{
-                RealityClient, TLSOptions, TlsClient, TransportLayer, WsClient,
-                XhttpClient,
+                RealityClient, TLSOptions, TlsClient, Transport, TransportLayer,
+                WsClient, XhttpClient,
             },
             utils::test_utils::{
                 Suite,
@@ -264,7 +264,8 @@ mod tests {
                     config_helper::test_config_base_dir,
                     consts::*,
                     docker_runner::{
-                        DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
+                        DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
+                        alloc_docker_port,
                     },
                 },
                 run_test_suites_and_cleanup,
@@ -622,5 +623,43 @@ mod tests {
         }));
 
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+    }
+
+    /// With a wrong public key the server cannot authenticate us and hands the
+    /// handshake to the cover site. The client must fail instead of sending
+    /// the VLESS request there.
+    #[tokio::test]
+    async fn test_vless_reality_wrong_public_key() -> anyhow::Result<()> {
+        initialize();
+        let host_port = alloc_docker_port();
+        let runner = get_xray_runner(VLESS_REALITY_SERVER_CONFIG, host_port).await?;
+        runner
+            .wait_for_log("started", std::time::Duration::from_secs(10))
+            .await?;
+        let server = runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
+        let reality = RealityClient::new(
+            "example.org".to_owned(),
+            [0x42; 32],
+            hex::decode("0123456789abcdef")?,
+            None,
+        );
+
+        runner
+            .run_and_cleanup(async move {
+                let stream =
+                    tokio::net::TcpStream::connect((server.as_str(), 10002)).await?;
+                let err = match reality.proxy_stream(Box::new(stream)).await {
+                    Ok(_) => {
+                        anyhow::bail!("handshake with the cover site succeeded")
+                    }
+                    Err(e) => e,
+                };
+                anyhow::ensure!(
+                    err.to_string().contains("Reality authentication failed"),
+                    "unexpected error: {err}"
+                );
+                Ok(())
+            })
+            .await
     }
 }

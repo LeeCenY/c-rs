@@ -1,8 +1,11 @@
 use async_trait::async_trait;
 use rustls::{
-    ClientConfig,
-    client::{RealityConfig, WebPkiServerVerifier},
-    pki_types::ServerName,
+    ClientConfig, DigitallySignedStruct, SignatureScheme,
+    client::{
+        RealityConfig, WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -22,6 +25,64 @@ use crate::{
         },
     },
 };
+
+/// The verifier `with_reality` falls back to when the server's certificate is
+/// not a Reality one. That means the server did not authenticate us and passed
+/// the handshake to the cover site, so fail like Xray does instead of sending
+/// the VLESS request there. Signatures are still checked with WebPKI.
+#[derive(Debug)]
+struct RejectNonRealityCert {
+    signatures: Arc<WebPkiServerVerifier>,
+}
+
+impl RejectNonRealityCert {
+    fn new() -> io::Result<Arc<Self>> {
+        let signatures = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Arc::new(Self { signatures }))
+    }
+}
+
+impl ServerCertVerifier for RejectNonRealityCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(
+            "Reality authentication failed: the server sent an ordinary \
+             certificate (check public-key, short-id and servername, or something \
+             on the path is redirecting the connection)"
+                .into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_verify_schemes()
+    }
+}
 
 #[derive(Clone)]
 pub struct Client(Arc<ClientInner>);
@@ -57,12 +118,12 @@ impl Client {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
             })?;
 
-        let verifier = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-            .build()
-            .map_err(io::Error::other)?;
-        let mut config = client_config_builder(verifier, self.client_fingerprint)?
-            .with_reality(reality)
-            .with_no_client_auth();
+        let mut config = client_config_builder(
+            RejectNonRealityCert::new()?,
+            self.client_fingerprint,
+        )?
+        .with_reality(reality)
+        .with_no_client_auth();
         if let Some(fingerprint) = self.client_fingerprint {
             fingerprint.apply(&mut config);
         }
@@ -198,6 +259,41 @@ mod tests {
         let c = Client::new("".to_string(), [0u8; 32], vec![0u8; 4], None);
         let err = c.proxy_stream(make_stream()).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // Reality authentication failed and the server answered as the cover
+    // site → the handshake fails and says why.
+    #[tokio::test]
+    async fn test_ordinary_certificate_is_rejected() -> anyhow::Result<()> {
+        setup();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["example.com".to_string()])?;
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der())
+                .map_err(anyhow::Error::msg)?;
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key_der)?;
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        tokio::spawn(async move {
+            let _ = acceptor.accept(server).await;
+        });
+
+        let c = Client::new(
+            "example.com".to_string(),
+            [7u8; 32],
+            vec![0x12, 0x34],
+            None,
+        );
+        let Err(err) = c.proxy_stream(Box::new(client)).await else {
+            anyhow::bail!("handshake with an ordinary certificate succeeded");
+        };
+        anyhow::ensure!(
+            err.to_string().contains("Reality authentication failed"),
+            "unexpected error: {err}"
+        );
+        Ok(())
     }
 
     // Valid params, server side dropped → TLS handshake error (not
