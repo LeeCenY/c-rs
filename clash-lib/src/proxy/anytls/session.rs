@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
@@ -27,14 +27,15 @@ use super::{
         CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, FRAME_HEADER_LEN, encode_frame,
         put_frame_header, read_frame,
     },
-    padding::{Chunk, PaddingScheme},
+    padding::{Chunk, DEFAULT_SCHEME, PaddingScheme},
     relay_buffer_size,
 };
 use crate::{proxy::AnyStream, session::SocksAddr};
 
 /// How long a reused session may take to acknowledge a stream.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a send may go on after the peer has ended its stream.
+/// How long a send may go on after the peer has ended its stream, and how long
+/// a stream may hold up the others.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The scheme for new sessions. The server may replace it.
@@ -112,7 +113,7 @@ impl Writer {
 #[derive(Clone)]
 struct StreamSlot {
     app: Arc<AsyncMutex<WriteHalf<DuplexStream>>>,
-    /// The server has reacted to the stream.
+    /// The peer has reacted to the stream.
     answered: Arc<AtomicBool>,
     done: CancellationToken,
 }
@@ -121,13 +122,80 @@ struct Shared {
     name: String,
     writer: AsyncMutex<Writer>,
     streams: Mutex<HashMap<u32, StreamSlot>>,
-    peer_v2: AtomicBool,
+    /// From the settings of the peer.
+    peer_version: OnceLock<u32>,
     /// A heartbeat reply is waiting to be sent.
     heartbeat: AtomicBool,
     closed: CancellationToken,
 }
 
+enum Role {
+    /// Takes padding schemes from the server.
+    Client(Arc<CurrentPadding>),
+    /// Passes on the streams that the client opens. False ends the session.
+    Server(Box<dyn Fn(AnyStream) -> bool + Send + Sync>),
+}
+
+/// The value of `key` in a settings frame.
+fn setting<'a>(settings: &'a str, key: &str) -> Option<&'a str> {
+    settings
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
 impl Shared {
+    fn new(name: &str, writer: Writer) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.to_owned(),
+            writer: AsyncMutex::new(writer),
+            streams: Default::default(),
+            peer_version: OnceLock::new(),
+            heartbeat: AtomicBool::new(false),
+            closed: CancellationToken::new(),
+        })
+    }
+
+    /// Handles what the peer sends until the session ends.
+    async fn run(self: &Arc<Self>, remote: ReadHalf<AnyStream>, role: &Role) {
+        tokio::select! {
+            _ = self.closed.cancelled() => {}
+            result = self.read_frames(remote, role) => {
+                if let Err(err) = result {
+                    debug!("anytls {} session ended: {err}", self.name);
+                }
+            }
+        }
+        self.closed.cancel();
+        self.streams().clear();
+    }
+
+    fn peer_is_v2(&self) -> bool {
+        self.peer_version.get().is_some_and(|version| *version >= 2)
+    }
+
+    fn set_peer_version(&self, settings: &str) {
+        let version = setting(settings, "v").and_then(|v| v.parse().ok());
+        // Only the first settings count.
+        let _ = self.peer_version.set(version.unwrap_or(1));
+    }
+
+    /// Adds a stream. Returns the app's end, and what `forward` reads.
+    fn add_stream(
+        &self,
+        id: u32,
+    ) -> (DuplexStream, ReadHalf<DuplexStream>, StreamSlot) {
+        let (app, relay) = tokio::io::duplex(duplex_buffer_size());
+        let (relay_read, relay_write) = tokio::io::split(relay);
+        let slot = StreamSlot {
+            app: Arc::new(AsyncMutex::new(relay_write)),
+            answered: Default::default(),
+            done: self.closed.child_token(),
+        };
+        self.streams().insert(id, slot.clone());
+        (app, relay_read, slot)
+    }
+
     fn streams(&self) -> MutexGuard<'_, HashMap<u32, StreamSlot>> {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -153,6 +221,15 @@ impl Shared {
         result
     }
 
+    /// Closes the session if sending takes longer than `limit`.
+    async fn send_within(&self, limit: Duration, frames: &[u8]) -> io::Result<()> {
+        let sent = tokio::time::timeout(limit, self.send(frames)).await;
+        if sent.is_err() {
+            self.closed.cancel();
+        }
+        sent?
+    }
+
     /// Sends for a stream. Closes the session if this is still stuck long
     /// after the stream's end.
     async fn send_for(
@@ -176,26 +253,13 @@ impl Shared {
     async fn read_frames(
         self: &Arc<Self>,
         mut remote: ReadHalf<AnyStream>,
-        padding: &CurrentPadding,
+        role: &Role,
     ) -> io::Result<()> {
         loop {
             let (cmd, id, data) = read_frame(&mut remote).await?;
             match cmd {
-                CMD_PSH => self.deliver(id, &data).await,
+                CMD_PSH => self.deliver(id, &data).await?,
                 CMD_FIN => self.end_stream(id),
-                CMD_SYNACK if data.is_empty() => {
-                    if let Some(slot) = self.streams().get(&id) {
-                        slot.answered.store(true, Ordering::Relaxed);
-                    }
-                }
-                CMD_SYNACK => {
-                    debug!(
-                        "anytls {} server failed to open stream {id}: {}",
-                        self.name,
-                        String::from_utf8_lossy(&data)
-                    );
-                    self.end_stream(id);
-                }
                 CMD_ALERT => {
                     warn!(
                         "anytls {} alert: {}",
@@ -204,20 +268,6 @@ impl Shared {
                     );
                     return Ok(());
                 }
-                CMD_SERVER_SETTINGS => {
-                    let v2 = String::from_utf8_lossy(&data)
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("v="))
-                        .any(|v| v.parse::<u32>().is_ok_and(|v| v >= 2));
-                    self.peer_v2.store(v2, Ordering::Relaxed);
-                }
-                CMD_UPDATE_PADDING_SCHEME => match PaddingScheme::parse(&data) {
-                    Some(scheme) => padding.set(scheme),
-                    None => warn!(
-                        "anytls {} ignores an invalid padding scheme",
-                        self.name
-                    ),
-                },
                 // Requests that come while a reply waits get no other one.
                 CMD_HEART_REQUEST
                     if !self.heartbeat.swap(true, Ordering::Relaxed) =>
@@ -230,25 +280,147 @@ impl Shared {
                         shared.heartbeat.store(false, Ordering::Relaxed);
                     });
                 }
-                _ => {}
+                _ => match role {
+                    Role::Client(padding) => {
+                        self.client_frame(cmd, id, &data, padding)
+                    }
+                    Role::Server(accept) => {
+                        if !self.server_frame(cmd, id, &data, accept).await? {
+                            return Ok(());
+                        }
+                    }
+                },
             }
         }
     }
 
-    async fn deliver(&self, id: u32, data: &[u8]) {
-        let Some(slot) = self.streams().get(&id).cloned() else {
-            return;
-        };
-        let mut app = slot.app.lock().await;
-        tokio::select! {
-            biased;
-            _ = slot.done.cancelled() => {}
-            result = app.write_all(data) => {
-                if let Err(err) = result {
-                    debug!("anytls {} stream {id} is gone: {err}", self.name);
+    fn client_frame(&self, cmd: u8, id: u32, data: &[u8], padding: &CurrentPadding) {
+        match cmd {
+            CMD_SYNACK if data.is_empty() => {
+                if let Some(slot) = self.streams().get(&id) {
+                    slot.answered.store(true, Ordering::Relaxed);
                 }
             }
+            CMD_SYNACK => {
+                debug!(
+                    "anytls {} server failed to open stream {id}: {}",
+                    self.name,
+                    String::from_utf8_lossy(data)
+                );
+                self.end_stream(id);
+            }
+            CMD_SERVER_SETTINGS => {
+                self.set_peer_version(&String::from_utf8_lossy(data));
+            }
+            CMD_UPDATE_PADDING_SCHEME => match PaddingScheme::parse(data) {
+                Some(scheme) => padding.set(scheme),
+                None => {
+                    warn!("anytls {} ignores an invalid padding scheme", self.name)
+                }
+            },
+            _ => {}
         }
+    }
+
+    /// False if the client is refused.
+    async fn server_frame(
+        self: &Arc<Self>,
+        cmd: u8,
+        id: u32,
+        data: &[u8],
+        accept: &(dyn Fn(AnyStream) -> bool + Send + Sync),
+    ) -> io::Result<bool> {
+        match cmd {
+            CMD_SETTINGS if self.peer_version.get().is_none() => {
+                let settings = String::from_utf8_lossy(data);
+                self.set_peer_version(&settings);
+                let mut reply = BytesMut::new();
+                let md5 = setting(&settings, "padding-md5");
+                if md5.is_some_and(|md5| md5 != PaddingScheme::default().md5()) {
+                    reply = encode_frame(
+                        CMD_UPDATE_PADDING_SCHEME,
+                        0,
+                        DEFAULT_SCHEME.as_bytes(),
+                    )?;
+                }
+                if self.peer_is_v2() {
+                    reply.extend_from_slice(&encode_frame(
+                        CMD_SERVER_SETTINGS,
+                        0,
+                        b"v=2",
+                    )?);
+                }
+                self.send(&reply).await?;
+            }
+            CMD_SYN if self.peer_version.get().is_none() => {
+                let reason = b"client did not send its settings";
+                self.send(&encode_frame(CMD_ALERT, 0, reason)?).await?;
+                return Ok(false);
+            }
+            CMD_SYN if !self.streams().contains_key(&id) => {
+                let (app, relay_read, slot) = self.add_stream(id);
+                let shared = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = shared.serve_stream(id, relay_read, slot).await
+                    {
+                        debug!("anytls {} stream {id}: {err}", shared.name);
+                    }
+                    shared.end_stream(id);
+                });
+                return Ok(accept(Box::new(app)));
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    async fn serve_stream(
+        &self,
+        id: u32,
+        relay_read: ReadHalf<DuplexStream>,
+        slot: StreamSlot,
+    ) -> io::Result<()> {
+        if self.peer_is_v2() {
+            // The outcome of the dial is not known here.
+            self.send_within(STALL_TIMEOUT, &encode_frame(CMD_SYNACK, id, &[])?)
+                .await?;
+        }
+        self.forward(id, relay_read, slot.done).await
+    }
+
+    /// Waits for the app, as the protocol has no flow control per stream. Ends
+    /// a stream that takes nothing for too long while there are others.
+    async fn deliver(self: &Arc<Self>, id: u32, mut data: &[u8]) -> io::Result<()> {
+        let Some(slot) = self.streams().get(&id).cloned() else {
+            return Ok(());
+        };
+        let mut app = slot.app.lock().await;
+        while !data.is_empty() {
+            let written = tokio::select! {
+                biased;
+                _ = slot.done.cancelled() => return Ok(()),
+                written = tokio::time::timeout(STALL_TIMEOUT, app.write(data)) => written,
+            };
+            match written {
+                Ok(Ok(n)) => data = &data[n..],
+                Ok(Err(err)) => {
+                    debug!("anytls {} stream {id} is gone: {err}", self.name);
+                    return Ok(());
+                }
+                Err(_) if self.streams().len() > 1 => {
+                    debug!("anytls {} stream {id} holds up the others", self.name);
+                    self.end_stream(id);
+                    let shared = self.clone();
+                    let fin = encode_frame(CMD_FIN, id, &[])?;
+                    tokio::spawn(async move {
+                        let _ = shared.send_within(STALL_TIMEOUT, &fin).await;
+                    });
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Forwards what the app writes until either side ends the stream.
@@ -276,6 +448,26 @@ impl Shared {
     }
 }
 
+/// Serves an authenticated client over `stream` until the session ends.
+/// `accept` gets each stream that the client opens, and ends the session by
+/// returning false. Streams start with the destination.
+pub(super) async fn serve(
+    name: &str,
+    stream: AnyStream,
+    accept: impl Fn(AnyStream) -> bool + Send + Sync + 'static,
+) {
+    let (read, io) = tokio::io::split(stream);
+    let writer = Writer {
+        io,
+        padding: Default::default(),
+        // Only clients pad their packets.
+        packets: u32::MAX,
+    };
+    let role = Role::Server(Box::new(accept));
+    Shared::new(name, writer).run(read, &role).await;
+}
+
+/// The client's side of a session.
 pub(super) struct Session {
     shared: Arc<Shared>,
     /// Grows with each session, so the pool can tell the newest.
@@ -303,34 +495,18 @@ impl Session {
         stream.write_all(&auth).await?;
         stream.flush().await?;
 
-        let (read, write) = tokio::io::split(stream);
-        let closed = CancellationToken::new();
-        let shared = Arc::new(Shared {
-            name: name.to_owned(),
-            writer: AsyncMutex::new(Writer {
-                io: write,
-                padding,
-                packets: 1,
-            }),
-            streams: Default::default(),
-            peer_v2: AtomicBool::new(false),
-            heartbeat: AtomicBool::new(false),
-            closed: closed.clone(),
-        });
+        let (read, io) = tokio::io::split(stream);
+        let writer = Writer {
+            io,
+            padding,
+            packets: 1,
+        };
+        let shared = Shared::new(name, writer);
+        let closed = shared.closed.clone();
 
         let reader = shared.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = reader.closed.cancelled() => {}
-                result = reader.read_frames(read, &current_padding) => {
-                    if let Err(err) = result {
-                        debug!("anytls {} session ended: {err}", reader.name);
-                    }
-                }
-            }
-            reader.closed.cancel();
-            reader.streams().clear();
-        });
+        let role = Role::Client(current_padding);
+        tokio::spawn(async move { reader.run(read, &role).await });
 
         Ok(Arc::new(Self {
             shared,
@@ -347,7 +523,7 @@ impl Session {
     /// Version 1 servers cannot acknowledge a stream, so a dead session would
     /// go unnoticed.
     pub(super) fn is_reusable(&self) -> bool {
-        !self.is_closed() && self.shared.peer_v2.load(Ordering::Relaxed)
+        !self.is_closed() && self.shared.peer_is_v2()
     }
 
     /// Opens a stream to `destination`. `on_end` gets the session back when
@@ -359,15 +535,8 @@ impl Session {
     ) -> io::Result<AnyStream> {
         let shared = self.shared.clone();
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
-        let (app, relay) = tokio::io::duplex(duplex_buffer_size());
-        let (relay_read, relay_write) = tokio::io::split(relay);
-        let slot = StreamSlot {
-            app: Arc::new(AsyncMutex::new(relay_write)),
-            answered: Default::default(),
-            done: shared.closed.child_token(),
-        };
-        let (answered, done) = (slot.answered.clone(), slot.done.clone());
-        shared.streams().insert(id, slot);
+        let (app, relay_read, slot) = shared.add_stream(id);
+        let StreamSlot { answered, done, .. } = slot;
 
         let mut frames = BytesMut::new();
         if id == 1 {
@@ -386,11 +555,7 @@ impl Session {
 
         // The first stream follows a handshake, so the server is there.
         let expect_ack = id > 1 && self.is_reusable();
-        let sent = tokio::time::timeout(SYNACK_TIMEOUT, shared.send(&frames)).await;
-        if sent.is_err() {
-            shared.closed.cancel();
-        }
-        sent??;
+        shared.send_within(SYNACK_TIMEOUT, &frames).await?;
 
         tokio::spawn(async move {
             let ack_timeout = async {
@@ -715,6 +880,179 @@ pub(super) mod tests {
         let (mut stuck, _) = open(&session, &mut server).await?;
         assert_eq!(stuck.read(&mut [0; 1]).await?, 0);
         assert!(session.is_closed());
+        Ok(())
+    }
+
+    /// Serves one end of a connection. Streams echo what follows the
+    /// destination.
+    fn echo_server() -> DuplexStream {
+        let (client, server) = duplex(1 << 20);
+        tokio::spawn(async move {
+            serve("test", Box::new(server), |mut stream| {
+                tokio::spawn(async move {
+                    SocksAddr::read_from(&mut stream).await?;
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    tokio::io::copy(&mut read, &mut write).await
+                });
+                true
+            })
+            .await;
+        });
+        client
+    }
+
+    #[tokio::test]
+    async fn serves_several_streams_at_once() -> anyhow::Result<()> {
+        let mut client = echo_server();
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=2").await?;
+        assert_eq!(
+            read_frame(&mut client).await?,
+            (CMD_SERVER_SETTINGS, 0, b"v=2".to_vec())
+        );
+
+        let mut address = BytesMut::new();
+        destination()?.write_buf(&mut address);
+        for id in [1, 2] {
+            write_frame(&mut client, CMD_SYN, id, &[]).await?;
+            write_frame(&mut client, CMD_PSH, id, &address).await?;
+            assert_eq!(read_frame(&mut client).await?, (CMD_SYNACK, id, vec![]));
+        }
+        for (id, data) in [(2, b"two"), (1, b"one"), (2, b"2nd")] {
+            write_frame(&mut client, CMD_PSH, id, data).await?;
+            assert_eq!(read_frame(&mut client).await?, (CMD_PSH, id, data.to_vec()));
+        }
+
+        // The end of one stream leaves the other alone.
+        write_frame(&mut client, CMD_FIN, 1, &[]).await?;
+        write_frame(&mut client, CMD_PSH, 1, b"late").await?;
+        write_frame(&mut client, CMD_PSH, 2, b"still here").await?;
+        assert_eq!(
+            read_frame(&mut client).await?,
+            (CMD_PSH, 2, b"still here".to_vec())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn our_client_reuses_a_session_with_our_server() -> anyhow::Result<()> {
+        let (client, mut server) = duplex(1 << 20);
+        let session =
+            Session::connect("test", Box::new(client), "secret", no_padding())
+                .await?;
+        server.read_exact(&mut [0; 34]).await?;
+        let mut wire = echo_server();
+        tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut server, &mut wire).await
+        });
+
+        for _ in 0..3 {
+            let (ended, end) = tokio::sync::oneshot::channel();
+            let mut stream = session
+                .clone()
+                .open_stream(&destination()?, |session| {
+                    let _ = ended.send(session.is_reusable());
+                })
+                .await?;
+            stream.write_all(b"ping").await?;
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"ping");
+            drop(stream);
+            assert!(end.await?);
+        }
+        Ok(())
+    }
+
+    /// Serves one end of a connection. Keeps the streams without reading them.
+    fn stalled_server(buffer: usize) -> DuplexStream {
+        let (client, server) = duplex(buffer);
+        tokio::spawn(async move {
+            let streams = Mutex::new(Vec::new());
+            serve("test", Box::new(server), move |stream| {
+                streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(stream);
+                true
+            })
+            .await;
+        });
+        client
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_stream_ends_only_if_it_holds_up_others() -> anyhow::Result<()> {
+        let mut client = stalled_server(1 << 20);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=1").await?;
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        let chunk = vec![0; u16::MAX as usize];
+        for _ in 0..=duplex_buffer_size() / chunk.len() {
+            write_frame(&mut client, CMD_PSH, 1, &chunk).await?;
+        }
+        let wait = STALL_TIMEOUT * 3;
+        let frame = tokio::time::timeout(wait, read_frame(&mut client)).await;
+        assert!(frame.is_err(), "a stream on its own may stall");
+
+        let mut client = stalled_server(1 << 20);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=1").await?;
+        for id in [1, 2] {
+            write_frame(&mut client, CMD_SYN, id, &[]).await?;
+        }
+        for _ in 0..=duplex_buffer_size() / chunk.len() {
+            write_frame(&mut client, CMD_PSH, 1, &chunk).await?;
+        }
+        write_frame(&mut client, CMD_HEART_REQUEST, 0, &[]).await?;
+        let mut frames = vec![
+            tokio::time::timeout(wait, read_frame(&mut client)).await??,
+            tokio::time::timeout(wait, read_frame(&mut client)).await??,
+        ];
+        frames.sort();
+        assert_eq!(
+            frames,
+            [(CMD_FIN, 1, vec![]), (CMD_HEART_RESPONSE, 0, vec![])]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_synack_closes_the_session() -> anyhow::Result<()> {
+        // Room for the server settings, but not for the SYNACK.
+        let mut client = stalled_server(FRAME_HEADER_LEN + 5);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=2").await?;
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        tokio::time::sleep(STALL_TIMEOUT * 2).await;
+        assert!(write_frame(&mut client, CMD_SYN, 2, &[]).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_streams_before_the_settings() -> anyhow::Result<()> {
+        let mut client = echo_server();
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        assert_eq!(read_frame(&mut client).await?.0, CMD_ALERT);
+        assert!(read_frame(&mut client).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_decide_what_the_server_sends() -> anyhow::Result<()> {
+        // A version 1 client with another scheme gets ours, and no SYNACK.
+        let mut client = echo_server();
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=1\npadding-md5=x").await?;
+        assert_eq!(
+            read_frame(&mut client).await?,
+            (
+                CMD_UPDATE_PADDING_SCHEME,
+                0,
+                DEFAULT_SCHEME.as_bytes().to_vec()
+            )
+        );
+        let mut data = BytesMut::new();
+        destination()?.write_buf(&mut data);
+        data.extend_from_slice(b"hi");
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        write_frame(&mut client, CMD_PSH, 1, &data).await?;
+        assert_eq!(read_frame(&mut client).await?, (CMD_PSH, 1, b"hi".to_vec()));
         Ok(())
     }
 }

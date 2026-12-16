@@ -17,10 +17,11 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tracing::info;
 
-use self::{handler::handle_connection, tls::build_tls_acceptor};
+use self::{handler::Inbound, tls::build_tls_acceptor};
 
 pub struct InboundOptions {
     pub addr: SocketAddr,
@@ -39,7 +40,7 @@ pub struct InboundOptions {
     /// Optional fallback address (`host:port`) for unauthenticated connections.
     pub fallback: Option<String>,
     /// Watch receiver for the live user list.
-    pub users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    pub users_rx: watch::Receiver<Vec<InboundUser>>,
 }
 
 pub struct AnytlsInbound {
@@ -50,7 +51,7 @@ pub struct AnytlsInbound {
     tls_acceptor: TlsAcceptor,
     password: String,
     fallback: Option<String>,
-    users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    users_rx: watch::Receiver<Vec<InboundUser>>,
 }
 
 impl Drop for AnytlsInbound {
@@ -93,25 +94,24 @@ impl InboundHandlerTrait for AnytlsInbound {
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "anytls")?;
 
         let mut users_rx = self.users_rx.clone();
-        let mut user_map =
-            build_user_map(&users_rx.borrow_and_update(), &self.password);
+        let (user_map, users) = watch::channel(build_user_map(
+            &users_rx.borrow_and_update(),
+            &self.password,
+        ));
+        let inbound = Inbound {
+            acceptor: self.tls_acceptor.clone(),
+            dispatcher: self.dispatcher.clone(),
+            users,
+            fw_mark: self.fw_mark,
+            fallback: self.fallback.clone(),
+        };
 
         loop {
             tokio::select! {
                 (stream, src_addr) = acceptor.accept() => {
-                    let tls_acceptor = self.tls_acceptor.clone();
-                    let dispatcher = self.dispatcher.clone();
-                    let map = Arc::clone(&user_map);
-                    let fw_mark = self.fw_mark;
-                    let fallback = self.fallback.clone();
-
-                    tokio::spawn(async move {
-                        handle_connection(
-                            stream, src_addr, tls_acceptor, dispatcher, map, fw_mark,
-                            fallback,
-                        )
-                        .await;
-                    });
+                    tokio::spawn(
+                        inbound.clone().handle_connection(stream, src_addr),
+                    );
                 }
 
                 Ok(()) = users_rx.changed() => {
@@ -121,7 +121,7 @@ impl InboundHandlerTrait for AnytlsInbound {
                         self.addr,
                         users.len()
                     );
-                    user_map = build_user_map(&users, &self.password);
+                    user_map.send_replace(build_user_map(&users, &self.password));
                 }
             }
         }

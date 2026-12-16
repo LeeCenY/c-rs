@@ -1,7 +1,9 @@
 //! AnyTLS frame codec — read/write the wire format and protocol constants.
 
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(test)]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 // AnyTLS frame command bytes (see the anytls protocol spec).
 pub(crate) const CMD_WASTE: u8 = 0;
@@ -68,6 +70,7 @@ pub(crate) fn encode_frame(
 }
 
 /// Write one AnyTLS frame to `writer` in a single call.
+#[cfg(test)]
 pub(crate) async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     command: u8,

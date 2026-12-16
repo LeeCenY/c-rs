@@ -6,7 +6,7 @@ use std::{collections::HashMap, ops::RangeInclusive};
 use crate::common::utils::{md5_str, rand_range};
 
 /// The scheme that anytls-go starts with. The MD5 covers these exact bytes.
-const DEFAULT_SCHEME: &str = "stop=8
+pub(super) const DEFAULT_SCHEME: &str = "stop=8
 0=30-30
 1=100-400
 2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000
